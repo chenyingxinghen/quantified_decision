@@ -27,17 +27,25 @@ import time
 import json
 import logging
 import sqlite3
+import importlib.util
+from bisect import bisect_left
+from functools import lru_cache
+import numpy as np
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, timedelta
+from pathlib import Path
 from typing import List, Dict, Optional, Any
 
 # 添加项目根目录
-from config.baostock_config import PROJECT_ROOT, DATABASE_PATH, SYSTEM_DATA_DIR
+from config.baostock_config import (
+    PROJECT_ROOT, DATABASE_PATH, SYSTEM_DATA_DIR, COVERAGE_ACTIVE_WINDOW_DAYS,
+)
 
 from core.automation.trader_interface import AutoTrader
 from config.automation_config import (
     SINGLE_BUY_RATIO, CASH_BUFFER, MAX_POSITIONS_AUTO,
     BUY_WINDOW_START, BUY_WINDOW_END, SELL_WINDOW_START, SELL_WINDOW_END,
+    AUTO_MIN_DATA_COVERAGE,
 )
 from config.strategy_config import TIME_STOP_DAYS, TIME_STOP_MIN_LOSS_PCT
 from core.exit_rules import evaluate_exit
@@ -54,6 +62,130 @@ logging.basicConfig(
     ]
 )
 logger = logging.getLogger("ExecutionController")
+
+
+def numpy_json_default(value):
+    if isinstance(value, np.floating):
+        return float(value)
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
+
+
+class DataFreshnessError(RuntimeError):
+    pass
+
+
+@lru_cache(maxsize=1)
+def _load_trade_calendar():
+    # 日历独立于行情库，避免把断更日误认成休市日；读取本地文件，不占行情会话。
+    try:
+        spec = importlib.util.find_spec('akshare')
+        if spec is None or spec.origin is None:
+            raise DataFreshnessError('缺少本地 A 股交易日历，禁止自动买入')
+        calendar_path = Path(spec.origin).parent / 'file_fold' / 'calendar.json'
+        values = json.loads(calendar_path.read_text(encoding='utf-8'))
+        days = tuple(sorted({datetime.strptime(value, '%Y%m%d').strftime('%Y-%m-%d')
+                             for value in values}))
+        if not days:
+            raise DataFreshnessError('本地交易日历为空，禁止自动买入')
+        return days
+    except (OSError, ValueError, TypeError) as e:
+        raise DataFreshnessError(f'无法读取本地交易日历，禁止自动买入: {e}') from e
+
+
+def required_daily_data_date(now=None):
+    now = now or datetime.now()
+    today = now.strftime('%Y-%m-%d')
+    days = _load_trade_calendar()
+    if not days[0] <= today <= days[-1]:
+        raise DataFreshnessError(f'交易日历未覆盖 {today}，禁止自动买入')
+    index = bisect_left(days, today)
+    if index == len(days) or days[index] != today:
+        raise DataFreshnessError(f'{today} 非交易日，禁止生成买入信号或买入')
+    if now.strftime('%H:%M:%S') < '17:30:00':
+        index -= 1
+    if index < 0:
+        raise DataFreshnessError(f'无法确定 {today} 的上一交易日，禁止自动买入')
+    return days[index]
+
+
+def check_market_data_freshness(db_path=None, now=None):
+    required = required_daily_data_date(now)
+    window_start = (datetime.strptime(required, '%Y-%m-%d')
+                    - timedelta(days=COVERAGE_ACTIVE_WINDOW_DAYS)).strftime('%Y-%m-%d')
+    path = Path(db_path or DATABASE_PATH).resolve()
+    try:
+        conn = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5.0)
+        try:
+            latest = conn.execute('SELECT MAX(date) FROM daily_data').fetchone()[0]
+            if latest != required:
+                raise DataFreshnessError(f'行情日期不符: 需要 {required}，实际 {latest or "无数据"}')
+            active = conn.execute(
+                'SELECT COUNT(DISTINCT code) FROM daily_data WHERE date >= ? AND date <= ?',
+                (window_start, required),
+            ).fetchone()[0]
+            covered = conn.execute(
+                'SELECT COUNT(DISTINCT code) FROM daily_data WHERE date = ? AND close > 0',
+                (required,),
+            ).fetchone()[0]
+            if not active or covered / active < AUTO_MIN_DATA_COVERAGE:
+                raise DataFreshnessError(
+                    f'行情更新不完整: {required} 已覆盖 {covered}/{active}，'
+                    f'要求至少 {AUTO_MIN_DATA_COVERAGE:.0%}'
+                )
+            index_codes = ('sh.000300', 'sh.000001', 'sz.399001', 'sz.399006')
+            index_dates = dict(conn.execute(
+                'SELECT code, MAX(date) FROM index_daily WHERE code IN (?,?,?,?) GROUP BY code',
+                index_codes,
+            ).fetchall())
+            missing = [f'{code}={index_dates.get(code, "无数据")}' for code in index_codes
+                       if index_dates.get(code) != required]
+            if missing:
+                raise DataFreshnessError(f'指数数据未到 {required}: {", ".join(missing)}')
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError) as e:
+        raise DataFreshnessError(f'无法核验行情数据库，禁止自动买入: {e}') from e
+    return required
+
+
+def check_buy_signal_freshness(signals, db_path=None, now=None):
+    if not isinstance(signals, list):
+        raise DataFreshnessError('买入信号必须是列表，禁止自动买入')
+    now = now or datetime.now()
+    required = check_market_data_freshness(db_path, now)
+    today = now.strftime('%Y-%m-%d')
+    path = Path(db_path or DATABASE_PATH).resolve()
+    try:
+        conn = sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5.0)
+        try:
+            for signal in signals:
+                if not isinstance(signal, dict):
+                    raise DataFreshnessError('买入信号格式无效，禁止自动买入')
+                code = signal.get('stock_code', '')
+                if not isinstance(code, str) or not code[:6].isdigit() or len(code[:6]) != 6:
+                    raise DataFreshnessError('买入信号缺少有效股票代码，禁止自动买入')
+                if signal.get('signal_date') != today:
+                    raise DataFreshnessError(f'{code} 信号非当日或缺少 signal_date')
+                if signal.get('data_date') != required or signal.get('factor_date') != required:
+                    raise DataFreshnessError(
+                        f'{code} 信号数据过期或缺少日期: 需要 {required}，'
+                        f'行情={signal.get("data_date")}，因子={signal.get("factor_date")}'
+                    )
+                latest = conn.execute(
+                    'SELECT MAX(date) FROM daily_data WHERE code = ? AND close > 0',
+                    (code[:6],),
+                ).fetchone()[0]
+                if latest != required:
+                    raise DataFreshnessError(f'{code} 行情未到 {required}: 实际 {latest or "无数据"}')
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError) as e:
+        raise DataFreshnessError(f'无法核验买入信号数据，禁止自动买入: {e}') from e
+    return required
 
 
 class OperationStatus(Enum):
@@ -248,14 +380,22 @@ class ExecutionController:
         """保存本地记录"""
         os.makedirs(os.path.dirname(self.tracking_file), exist_ok=True)
         try:
+            tracking_json = json.dumps(self.tracking_data, ensure_ascii=False, indent=4,
+                                       default=numpy_json_default)
             with open(self.tracking_file, 'w', encoding='utf-8') as f:
-                json.dump(self.tracking_data, f, ensure_ascii=False, indent=4)
+                f.write(tracking_json)
         except Exception as e:
             logger.error(f"保存 tracking 文件出错: {e}")
 
     def set_buy_signals(self, signals: List[Dict]):
         """设置今日待执行的买入信号"""
         today = datetime.now().strftime("%Y-%m-%d")
+        if signals:
+            try:
+                check_buy_signal_freshness(signals, self._db_path, datetime.now())
+            except DataFreshnessError as e:
+                logger.error(f"拒绝加载买入信号: {e}")
+                signals = []
         self.signals_cache = signals
 
         # 如果是新的一天，重置 processed_today
@@ -274,6 +414,7 @@ class ExecutionController:
         full_signals: 外部传入的完整信号列表（含价格等信息）。
         返回恢复的信号列表（同时更新 signals_cache）。
         """
+        self.signals_cache = []
         today = datetime.now().strftime("%Y-%m-%d")
         if self.tracking_data.get("current_day") != today:
             logger.info("pending_buys 属于昨日，不恢复。")
@@ -285,6 +426,11 @@ class ExecutionController:
 
         restored = [s for s in full_signals if s.get('stock_code', '')[:6] in pending]
         if restored:
+            try:
+                check_buy_signal_freshness(restored, self._db_path, datetime.now())
+            except DataFreshnessError as e:
+                logger.error(f"拒绝恢复过期买入信号: {e}")
+                return []
             self.signals_cache = restored
             logger.info(f"从 pending_buys 恢复 {len(restored)} 个买入信号: {[s['stock_code'] for s in restored]}")
         return restored
@@ -355,57 +501,144 @@ class ExecutionController:
         logger.info(f"持仓同步运行完毕，实盘持仓 {len(real_positions)} 只: {real_codes}")
         return real_positions
 
+    def _verify_entrust_by_ui(self, code: str, side: str, amount: int) -> Optional[Dict]:
+        """回执未确认时通过客户端 UI 查询当日委托（只读，绝不重发委托）。"""
+        verifier = getattr(self.trader, 'verify_entrust', None)
+        if not verifier:
+            return None
+        try:
+            return verifier(code, side=side, amount=amount)
+        except Exception as e:
+            logger.error(f"  {code} UI 委托核验异常: {e}")
+            return None
+
     def _execute_with_retry(self, action_func, max_retries=3, retry_delay=2,
-                            price_adjust_callback=None) -> Dict:
-        """通用重试执行，处理 GUI 自动化的不确定性。
+                            price_adjust_callback=None, verify_callback=None) -> Dict:
+        """执行下单并解释回执。
+
+        实盘铁律：**只有明确拿到委托回执才算成功；任何「结果未确认」都绝不重发**。
+
+        GUI 自动化里「读弹窗失败 / 抛异常 / 没有回执」与「委托失败」是两回事：
+        委托可能已经进了交易所，可用股份/资金已被冻结。旧实现把这类情况当成
+        可重试失败，造成 2026-11-12 688557 同一笔卖单被提交 6 次，后续每次都被
+        券商以「输入数量超出最大可卖数量(0股)」拒绝。
+
+        允许重试的只有两类**明确发生在提交之前**的拒绝/故障：
+          1. 涨跌停价格越界（券商明确拒绝，回执里带允许价格区间）；
+          2. 验证码识别失败（连数据都没读到，委托不可能发出）。
+        其余一律返回 UNKNOWN，由调用方写 tracking 并交人工核对今日委托。
+
         price_adjust_callback: (min_price, max_price) -> bool，遇到涨跌限制时调用。
+        verify_callback: () -> dict|None，回执未确认时通过客户端 UI 查询当日委托核验；
+                         查到匹配委托（{"verified": True, ...}）才按成功处理，绝不重发。
         """
         last_res = {"status": "error", "msg": "execution_not_started"}
-        
+
+        def try_ui_verify():
+            """只读核验：查到已提交委托就按成功处理，查不到仍保持未确认。"""
+            if not verify_callback:
+                return None
+            try:
+                verified = verify_callback()
+            except Exception as e:
+                logger.error(f"UI 委托核验异常: {e}")
+                return None
+            if verified and verified.get('verified'):
+                entrust_no = verified.get('entrust_no', '-')
+                logger.warning(
+                    f"未读到委托回执，但 UI 当日委托查询确认已提交 "
+                    f"(委托号 {entrust_no}, 状态 {verified.get('status', '-')})，按成功处理。"
+                )
+                return {
+                    "op_status": OperationStatus.SUCCESS,
+                    "raw": {"entrust_no": entrust_no, "message": "verified_by_ui",
+                            "detail": verified},
+                    "verified_by_ui": True,
+                }
+            logger.error(f"UI 当日委托查询未找到匹配委托: {verified}")
+            return None
+
         for i in range(max_retries):
             try:
                 res = action_func()
-                if res.get('entrust_no') or res.get('status') == 'success':
-                    return {"op_status": OperationStatus.SUCCESS, "raw": res}
-                
-                msg = str(res.get('message', res.get('msg', '')))
-                msg_lower = msg.lower()
-
-                if "no active desktop" in msg_lower or "moving mouse cursor" in msg_lower:
-                    logger.error("桌面不可交互，停止重试。")
-                    return {"op_status": OperationStatus.FAILED, "raw": res}
-
-                if "超过涨跌限制" in msg or "涨跌限制" in msg:
-                    min_p, max_p = _parse_price_limit_from_error(msg)
-                    logger.warning(f"委托价超出涨跌限制，允许范围: {min_p}-{max_p}")
-                    if price_adjust_callback and min_p is not None:
-                        if price_adjust_callback(min_p, max_p):
-                            time.sleep(retry_delay)
-                            continue
-                    return {"op_status": OperationStatus.FAILED, "raw": res,
-                            "price_limit": (min_p, max_p)}
-
-                retry_keywords = ["验证码", "超时", "未响应", "识别", "captcha", "timeout", "failed to refresh"]
-                if any(k in msg_lower for k in retry_keywords):
-                    logger.warning(f"GUI 故障 ({msg})，第 {i+2}/{max_retries} 次重试...")
-                    time.sleep(retry_delay * (i + 1))
-                    continue
-                
-                skip_keywords = ["资金不足", "余额不足", "insufficent", "invalid", "交易时间", "可用余额"]
-                if any(k in msg_lower for k in skip_keywords) or res.get("status") == "skipped":
-                    return {"op_status": OperationStatus.SKIPPED, "raw": res}
-
-                last_res = res
             except Exception as e:
-                err_msg = str(e).lower()
-                if "no active desktop" in err_msg or "moving mouse cursor" in err_msg:
+                err_msg = str(e)
+                if "no active desktop" in err_msg.lower() or "moving mouse cursor" in err_msg.lower():
                     logger.error(f"桌面不可交互，停止重试: {e}")
-                    return {"op_status": OperationStatus.FAILED, "raw": {"status": "error", "msg": str(e)}}
-                logger.error(f"执行异常 (第 {i+1}/{max_retries} 次): {e}")
-                time.sleep(retry_delay)
-                last_res = {"status": "error", "msg": str(e)}
+                    return {"op_status": OperationStatus.FAILED,
+                            "raw": {"status": "error", "msg": err_msg}}
+                logger.error(
+                    f"下单过程抛异常，委托结果未确认，**禁止自动重发**: {e}"
+                    f"{'；尝试通过客户端 UI 查询当日委托核验' if verify_callback else ''}。"
+                )
+                ui_verified = try_ui_verify()
+                if ui_verified:
+                    return ui_verified
+                return {"op_status": OperationStatus.UNKNOWN,
+                        "raw": {"status": "unknown", "message": err_msg},
+                        "needs_manual_check": True}
 
-        return {"op_status": OperationStatus.FAILED, "raw": last_res}
+            if not isinstance(res, dict):
+                res = {"message": str(res)}
+
+            has_entrust = bool(res.get('entrust_no'))
+            # 伪成功回执：easytrader 父类 _handle_pop_dialogs 在循环正常结束时
+            # 无条件返回 {"message": "success"}，它没有委托号，绝不能算成交。
+            fake_success = (not has_entrust
+                            and str(res.get('message', '')).strip().lower() == 'success')
+            if has_entrust or (res.get('status') == 'success' and not fake_success):
+                return {"op_status": OperationStatus.SUCCESS, "raw": res}
+
+            msg = str(res.get('message', res.get('msg', '')))
+            msg_lower = msg.lower()
+            last_res = res
+
+            if "no active desktop" in msg_lower or "moving mouse cursor" in msg_lower:
+                logger.error("桌面不可交互，停止重试。")
+                return {"op_status": OperationStatus.FAILED, "raw": res}
+
+            # 明确的价格拒绝：委托没有发出，可以改价后重试
+            if "超过涨跌限制" in msg or "涨跌限制" in msg:
+                min_p, max_p = _parse_price_limit_from_error(msg)
+                logger.warning(f"委托价超出涨跌限制，允许范围: {min_p}-{max_p}")
+                if price_adjust_callback and min_p is not None:
+                    if price_adjust_callback(min_p, max_p):
+                        time.sleep(retry_delay)
+                        continue
+                return {"op_status": OperationStatus.FAILED, "raw": res,
+                        "price_limit": (min_p, max_p)}
+
+            # 券商明确拒绝 / 无需执行：委托没发出，也不需要重试
+            skip_keywords = [
+                "资金不足", "余额不足", "insufficent", "invalid", "交易时间",
+                "可用余额", "最大可卖数量", "可卖数量", "输入数量超出",
+                "zero_balance", "no_position", "持仓为 0",
+            ]
+            if any(k in msg_lower for k in skip_keywords) or res.get("status") == "skipped":
+                return {"op_status": OperationStatus.SKIPPED, "raw": res}
+
+            # 验证码类：发生在读数据/提交前，委托不可能发出，才允许重试
+            pre_submit_keywords = ["验证码", "captcha", "识别", "failed to refresh"]
+            if any(k in msg_lower for k in pre_submit_keywords):
+                logger.warning(f"提交前故障 ({msg})，第 {i+2}/{max_retries} 次重试...")
+                time.sleep(retry_delay * (i + 1))
+                continue
+
+            # 其它一切（伪 success / unknown / 超时 / 未响应 / 弹窗异常）：结果未确认
+            logger.error(
+                f"未取得明确委托回执，委托结果未确认，**禁止自动重发**"
+                f"{'；尝试通过客户端 UI 查询当日委托核验' if verify_callback else ''}。"
+                f"原始响应: {res}"
+            )
+            ui_verified = try_ui_verify()
+            if ui_verified:
+                return ui_verified
+            return {"op_status": OperationStatus.UNKNOWN, "raw": res,
+                    "needs_manual_check": True}
+
+        logger.error(f"提交前故障重试耗尽，未取得委托回执，标记 UNKNOWN: {last_res}")
+        return {"op_status": OperationStatus.UNKNOWN, "raw": last_res,
+                "needs_manual_check": True}
 
     def execute_buys(self):
         """执行买入任务（开盘时间窗内运行）"""
@@ -413,11 +646,16 @@ class ExecutionController:
             logger.info("无待买入信号，跳过。")
             return
 
-        # 所有信号已处理完毕（全部 SUCCESS/SKIPPED/FAILED），静默跳过
+        try:
+            check_buy_signal_freshness(self.signals_cache, self._db_path, datetime.now())
+        except DataFreshnessError as e:
+            logger.error(f"数据时效检查未通过，禁止买入（卖出不受影响）: {e}")
+            return
+
+        # 所有信号今日已有终态（含 UNKNOWN），静默跳过。
+        # UNKNOWN = 委托结果未确认，必须像 FAILED 一样阻断重发，否则下一轮调度会重复买入。
         all_done = all(
-            self.tracking_data["processed_today"].get(s['stock_code'][:6]) in (
-                OperationStatus.SUCCESS.value, OperationStatus.SKIPPED.value, OperationStatus.FAILED.value
-            )
+            self.tracking_data["processed_today"].get(s['stock_code'][:6]) is not None
             for s in self.signals_cache
         )
         if all_done:
@@ -561,6 +799,11 @@ class ExecutionController:
                     logger.warning(f"  {code}: 资金不足 (可用={running_avail:.2f}, 需要={required:.2f})")
                     return {"status": "skipped", "msg": "资金不足以执行下一笔下单"}
 
+                try:
+                    check_buy_signal_freshness([signal], self._db_path, datetime.now())
+                except DataFreshnessError as e:
+                    logger.error(f"下单前数据时效检查未通过，禁止买入 {code}: {e}")
+                    return {"status": "skipped", "msg": f"数据时效检查未通过: {e}"}
                 return self.trader.buy(code, amount=volume, price=buy_price_box[0])
 
             def on_buy_price_limit_error(min_price, max_price) -> bool:
@@ -573,7 +816,11 @@ class ExecutionController:
                     return True
                 return False
 
-            res_report = self._execute_with_retry(do_buy, price_adjust_callback=on_buy_price_limit_error)
+            res_report = self._execute_with_retry(
+                do_buy,
+                price_adjust_callback=on_buy_price_limit_error,
+                verify_callback=lambda: self._verify_entrust_by_ui(code, 'buy', volume),
+            )
 
             if res_report["op_status"] == OperationStatus.SUCCESS:
                 self.tracking_data["processed_today"][base_code] = OperationStatus.SUCCESS.value
@@ -598,9 +845,16 @@ class ExecutionController:
                 self.tracking_data["processed_today"][base_code] = OperationStatus.SKIPPED.value
             else:
                 reason = res_report["raw"].get('message', res_report["raw"].get('msg', ''))
-                logger.error(f"  [失败] {code}: {reason}")
-                self.tracking_data["processed_today"][base_code] = OperationStatus.FAILED.value
-            
+                if res_report["op_status"] == OperationStatus.UNKNOWN:
+                    logger.error(
+                        f"  [待人工核对] {code} 买入委托结果未确认 ({reason})，"
+                        f"本日不再自动重发，请核对今日委托/成交。"
+                    )
+                else:
+                    logger.error(f"  [失败] {code}: {reason}")
+                # 写入真实终态：UNKNOWN 也必须落盘，否则下一轮调度会重复买入。
+                self.tracking_data["processed_today"][base_code] = res_report["op_status"].value
+
             self._save_tracking()
             time.sleep(1)
 
@@ -641,9 +895,12 @@ class ExecutionController:
                 logger.info(f"  {code} 今日买入 (T+1 保护)，跳过。")
                 continue
             
+            # 幂等：**任何**终态都阻断本日再次卖出。
+            # 旧实现只跳过 SUCCESS/SKIPPED，FAILED 会在每分钟一次的尾盘 job 里
+            # 被重新执行（2026-11-12 688557 就是这样被提交了 6 次）；UNKNOWN 更不能重发。
             sell_status = self.tracking_data["processed_today"].get(f"sell_{base_code}")
-            if sell_status in [OperationStatus.SUCCESS.value, OperationStatus.SKIPPED.value]:
-                logger.info(f"  {code} 今日已执行卖出操作 (状态: {sell_status})，跳过防止重复下单。")
+            if sell_status is not None:
+                logger.info(f"  {code} 今日已有卖出终态记录 (状态: {sell_status})，跳过防止重复下单。")
                 continue
 
             # 获取元数据
@@ -699,15 +956,19 @@ class ExecutionController:
                 reason = decision.reason
                 logger.info(f"  {code} 触发卖出: {reason} | 持有 {holding_days}D | 浮盈 {unrealized_pnl_pct*100:.2f}%")
                 success, op_status = self._do_sell_robust(code, ref_price=current_price, is_st=is_st, avail_amount=avail_amount)
-                if op_status in [OperationStatus.SUCCESS, OperationStatus.SKIPPED]:
-                    self.tracking_data["processed_today"][f"sell_{base_code}"] = op_status.value
+
+                # 无论成功/跳过/失败/未确认，都写终态并立即落盘，
+                # 杜绝跨调度周期重复提交（旧实现漏写了 UNKNOWN，且注释与跳过名单矛盾）。
+                self.tracking_data["processed_today"][f"sell_{base_code}"] = op_status.value
+                if op_status == OperationStatus.SUCCESS:
                     if success and base_code in self.tracking_data["positions"]:
                         del self.tracking_data["positions"][base_code]
-                    self._save_tracking()
-                elif op_status == OperationStatus.FAILED:
-                    # 记录失败状态，当日不再重试，避免反复下单
-                    self.tracking_data["processed_today"][f"sell_{base_code}"] = OperationStatus.FAILED.value
-                    self._save_tracking()
+                elif op_status == OperationStatus.UNKNOWN:
+                    logger.error(
+                        f"  [待人工核对] {code} 卖出委托结果未确认，本日**不再自动重发**；"
+                        f"请查询券商今日委托/成交后再决定撤单或补卖，本地持仓元数据保留。"
+                    )
+                self._save_tracking()
             else:
                 logger.info(f"  {code} 持有 {holding_days}D | 浮盈 {unrealized_pnl_pct*100:.2f}% | 继续持有。")
 
@@ -801,14 +1062,21 @@ class ExecutionController:
 
         res_report = self._execute_with_retry(
             attempt_sell,
-            price_adjust_callback=on_price_limit_error
+            price_adjust_callback=on_price_limit_error,
+            verify_callback=lambda: self._verify_entrust_by_ui(code, 'sell', avail_amount),
         )
         
         if res_report["op_status"] == OperationStatus.SUCCESS:
             logger.info(f"  [OK] {code} 卖出成功，委托号: {res_report['raw'].get('entrust_no', '-')}")
             return True, res_report["op_status"]
         elif res_report["op_status"] == OperationStatus.SKIPPED:
-            logger.warning(f"  [跳过] {code} 卖出: {res_report['raw'].get('msg', '')}")
+            logger.warning(f"  [跳过] {code} 卖出: {res_report['raw'].get('msg', res_report['raw'].get('message', ''))}")
+            return False, res_report["op_status"]
+        elif res_report["op_status"] == OperationStatus.UNKNOWN:
+            logger.error(
+                f"  [待人工核对] {code} 卖出委托结果未确认，禁止自动重发: "
+                f"{res_report['raw'].get('message', res_report['raw'].get('msg', ''))}"
+            )
             return False, res_report["op_status"]
         else:
             logger.error(f"  [失败] {code} 卖出: {res_report['raw'].get('message', res_report['raw'].get('msg', ''))}")

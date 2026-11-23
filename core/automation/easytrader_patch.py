@@ -156,7 +156,21 @@ from easytrader import pop_dialog_handler
 class PatchedTradePopDialogHandler(pop_dialog_handler.TradePopDialogHandler):
     """
     增强版弹窗处理器：使用更通用的方式抓取标题和内容。
+
+    与父类 TradePopDialogHandler 的关键区别：父类 handle("提示信息") 对未识别的
+    文本直接 return None —— 既不点按钮也不关闭弹窗，导致 _handle_pop_dialogs 的
+    while 每 0.5s 反复扫同一个错误弹窗，循环结束时还被上报成 success。
+    2026-11-12 的「输入数量超出最大可卖数量(0股)」就是这样被吞掉的。
     """
+
+    # 券商明确拒绝委托的错误文本：这些弹窗必须关闭并把原文回传上层
+    REJECT_PATTERNS = (
+        "超出最大可卖数量", "输入数量超出", "超过涨跌限制", "涨跌限制",
+        "资金不足", "余额不足", "非交易时间", "委托失败", "委托被拒绝",
+        "不允许", "无此权限", "超出可买数量",
+    )
+    REJECT_RE = re.compile(r"超出.{0,8}(最大可卖|可卖|可用|最大可买).{0,6}数量")
+
     def _extract_content(self):
         """深度扫描弹窗内的所有文本控件"""
         try:
@@ -164,10 +178,10 @@ class PatchedTradePopDialogHandler(pop_dialog_handler.TradePopDialogHandler):
             top = self._app.top_window()
             # 确保我们真的在看一个弹窗，而不是主窗体
             # 注意：PatchedTradePopDialogHandler 实例创建时 app 是一样的，但我们需要确保我们没在扫主窗体
-            
+
             elements = top.descendants()
             # logger.info(f"扫到 {len(elements)} 个候选控件")
-            
+
             extracted_texts = []
             for e in elements:
                 try:
@@ -178,34 +192,65 @@ class PatchedTradePopDialogHandler(pop_dialog_handler.TradePopDialogHandler):
                             extracted_texts.append(txt)
                 except:
                     continue
-            
+
             content = " ".join(extracted_texts) if extracted_texts else top.window_text()
             return content
         except Exception as e:
             logger.error(f"提取内容失败: {e}")
             return ""
 
+    def _dismiss(self):
+        """关闭拒绝/未知弹窗：只点「否 / 取消」这类取消按钮，或发 ESC。
+
+        刻意**不点「确定 / 是 / OK」**：未知弹窗可能是「委托确认」，误点确认
+        会真的发出第二笔委托。宁可让系统判为「结果未确认」，交人工核对。
+        也绝不能像父类那样留着弹窗不管——那会让 _handle_pop_dialogs 空转。
+        """
+        top = self._app.top_window()
+        for pattern in (r"否.*", r"取消", r"Cancel"):
+            try:
+                btn = top.child_window(title_re=pattern, class_name="Button")
+                if btn.exists(timeout=0.2):
+                    btn.click()
+                    return
+            except Exception:
+                continue
+        try:
+            top.type_keys("{ESC}")
+        except Exception as e:
+            logger.warning(f"关闭弹窗失败: {e}")
+
     def handle(self, title):
         # 如果标题为空，尝试从窗口本身获取
         if not title:
             try: title = self._app.top_window().window_text()
-            except: title = "未知弹窗"
-            
+            except Exception: title = ""
+
         logger.info(f"正在处理弹窗: [{title}]")
         content = self._extract_content()
         logger.info(f"内容详情: {content}")
 
-        # 核心修复：处理“成功”但在不同标题下的情况
+        # 1) 券商明确拒绝：关掉弹窗并把原文回传，绝不吞掉
+        if any(p in content for p in self.REJECT_PATTERNS) or self.REJECT_RE.search(content):
+            logger.warning(f"券商拒绝委托: {content[:200]}")
+            self._dismiss()
+            return {"status": "rejected", "message": content}
+
+        # 2) 明确成功：只有抓到合同编号才算成交
         if ("提示" in title or "信息" in title) and "成功" in content:
             try:
                 entrust_no = self._extract_entrust_id(content)
                 logger.info(f"捕获到委托单号: {entrust_no}")
                 self._submit_by_click()
                 return {"entrust_no": entrust_no, "message": "success"}
-            except:
-                logger.warning("匹配单号失败，仅返回成功状态")
+            except Exception:
+                logger.warning("匹配单号失败，按未确认回执处理")
+                self._dismiss()
+                return {"message": "success_but_no_entrust_no", "content": content}
 
-        return super().handle(title)
+        # 3) 其它弹窗：同样回传内容，绝不静默 return None
+        self._dismiss()
+        return {"message": "unknown_dialog", "content": content}
 
 class RobustClientTrader(ClientTrader):
     """
@@ -308,6 +353,19 @@ class RobustClientTrader(ClientTrader):
             logger.error(f"连接失败: {e}", exc_info=True)
             raise
 
+    def _has_popup_title_control(self, window) -> bool:
+        """窗口是否含同花顺弹窗标题控件（POP_DIALOD_TITLE_CONTROL_ID=1365）。
+
+        真正的委托回执/确认弹窗有这个控件；主窗体的资金/持仓浮动面板没有。
+        2026-11-12/17 两次事故都是把 456x208 的 Afx 浮动面板误判成弹窗，
+        之后在它上面找标题控件超时，把已提交的委托误报为「结果未确认」。
+        """
+        try:
+            control_id = getattr(self._config, 'POP_DIALOD_TITLE_CONTROL_ID', 1365)
+            return window.child_window(control_id=control_id).exists(timeout=0.2)
+        except Exception:
+            return False
+
     def is_exist_pop_dialog(self):
         """增强版弹窗识别：通过 handle, class, size 多重校验"""
         self.wait(0.5)
@@ -345,10 +403,15 @@ class RobustClientTrader(ClientTrader):
                 logger.info(f"侦测到关键字弹窗: [{title}] (Class: {cls})")
                 return True
                 
-            # 3. 如果是 Afx 窗口但尺寸很小且 handle 不一样
+            # 3. Afx 小窗：必须同时含弹窗标题控件才认作弹窗。
+            #    同花顺主窗体的资金/持仓浮动面板（实测 456x208, title=[]）也符合
+            #    「Afx + 小尺寸」，但它没有 1365 标题控件，必须以它排除，
+            #    否则委托回执被误判为 unknown_no_confirmation（11-12 / 11-17 事故）。
             if "Afx" in cls and width < 600 and height < 400:
-                logger.info(f"侦测到疑似小型 Afx 弹窗: [{title}] ({width}x{height})")
-                return True
+                if self._has_popup_title_control(top):
+                    logger.info(f"侦测到小型 Afx 弹窗（含标题控件）: [{title}] ({width}x{height})")
+                    return True
+                logger.debug(f"跳过 Afx 浮动面板（无标题控件）: [{title}] ({width}x{height})")
 
             return False
         except Exception as e:
@@ -421,43 +484,87 @@ class RobustClientTrader(ClientTrader):
         return self._handle_pop_dialogs(PatchedTradePopDialogHandler)
 
     def _submit_trade(self):
-        """增强提交：点击 + 回车补偿"""
+        """提交委托：只点一次，绝不补发按键。
+
+        旧实现在「点击后 1s 未见弹窗」时补发 {ENTER}，但弹窗延迟/误判很常见，
+        补发的回车可能落在已提交的委托上造成二次下单
+        （2026-11-12 14:52:25 日志实测）。弹窗统一交给 _handle_pop_dialogs 处理；
+        点击本身异常时直接向上抛，由上层判定为「结果未确认」而不是重试。
+        """
         logger.info("正在尝试点击 [提交] 按钮...")
-        try:
-            self._main.set_focus()
-            control_id = getattr(self._config, 'TRADE_SUBMIT_CONTROL_ID', 1006)
-            btn = self._main.child_window(control_id=control_id)
-            try: btn.set_focus()
-            except: pass
-            
-            btn.click_input()
-            self.wait(1.0) 
-            
-            if not self.is_exist_pop_dialog():
-                logger.info("点击后未见弹窗，尝试通过发送 {ENTER} 键补发提交...")
-                self._main.set_focus()
-                self._main.type_keys("{ENTER}")
-                self.wait(1.0)
-        except Exception as e:
-            logger.warning(f"提交操作异常: {e}")
-            self._main.type_keys("{ENTER}")
+        self._main.set_focus()
+        control_id = getattr(self._config, 'TRADE_SUBMIT_CONTROL_ID', 1006)
+        btn = self._main.child_window(control_id=control_id)
+        try: btn.set_focus()
+        except Exception: pass
+        btn.click_input()
+        self.wait(1.0)
 
     def _get_pop_dialog_title(self):
-        """覆盖标题获取逻辑：优先从窗口标题栏读取"""
+        """覆盖标题获取逻辑：优先从窗口标题栏读取；异常向上抛，不伪造「提示」。"""
+        from pywinauto import findwindows
         try:
             top = self._app.top_window()
             title = top.window_text()
             if title: return title
             return super()._get_pop_dialog_title()
-        except:
-            return "提示"
+        except findwindows.ElementNotFoundError:
+            raise
+        except Exception as e:
+            logger.debug(f"读取弹窗标题失败: {e}")
+            return ""
+
+    # is_exist_pop_dialog 每次 wait(0.5)，20 轮约 10s 上限，避免空转数分钟
+    MAX_POP_DIALOG_ROUNDS = 20
+    # 回执弹窗可能比点击晚 1-2s 才弹出；前几轮未见弹窗不立即判未确认，
+    # 连续 POPUP_GRACE_ROUNDS 轮（约 3s）都没有才结束等待。
+    POPUP_GRACE_ROUNDS = 6
 
     def _handle_pop_dialogs(self, handler_class=pop_dialog_handler.PopDialogHandler):
+        """交易弹窗循环：带轮数上限与回执确认，绝不把「没读到弹窗」当成成交。"""
         logger.info(f"进入弹窗处理循环，使用处理器: {handler_class.__name__}")
-        if handler_class == pop_dialog_handler.TradePopDialogHandler:
+        if handler_class is pop_dialog_handler.TradePopDialogHandler:
             handler_class = PatchedTradePopDialogHandler
-        res = super()._handle_pop_dialogs(handler_class)
-        logger.info(f"退出弹窗处理循环，结果: {res}")
+        # 查询/撤单等仍走 easytrader 原逻辑，本次收紧只作用于下单路径。
+        if handler_class is not PatchedTradePopDialogHandler:
+            res = super()._handle_pop_dialogs(handler_class)
+            logger.info(f"退出弹窗处理循环，结果: {res}")
+            return res
+
+        from pywinauto import findwindows
+        handler = handler_class(self._app)
+        last_result = None
+        missed_rounds = 0
+        for _ in range(self.MAX_POP_DIALOG_ROUNDS):
+            if not self.is_exist_pop_dialog():
+                missed_rounds += 1
+                if missed_rounds >= self.POPUP_GRACE_ROUNDS:
+                    logger.debug(f"连续 {missed_rounds} 轮未见弹窗，结束等待回执")
+                    break
+                continue
+            missed_rounds = 0  # 见到弹窗即重置宽限计数
+            try:
+                title = self._get_pop_dialog_title()
+            except findwindows.ElementNotFoundError:
+                logger.warning("弹窗标题控件消失，未取得委托回执")
+                break
+            result = handler.handle(title)
+            if isinstance(result, dict):
+                # 明确成交 / 明确拒绝都是终态，立即返回。
+                if result.get("entrust_no") or result.get("status") == "rejected":
+                    logger.info(f"退出弹窗处理循环，结果: {str(result)[:300]}")
+                    return result
+                # 未知弹窗可能只是二次确认的前置弹窗，记录内容后继续等回执。
+                last_result = result
+        else:
+            logger.warning(
+                f"弹窗处理循环达到上限 {self.MAX_POP_DIALOG_ROUNDS} 轮，未取得委托回执"
+            )
+
+        # 父类在这里无条件 return {"message": "success"}，是 2026-11-12 假成功的源头。
+        # 没有明确回执就只能是 unknown，由上层标记「结果未确认」并禁止重发。
+        res = last_result or {"message": "unknown_no_confirmation"}
+        logger.info(f"退出弹窗处理循环，结果: {str(res)[:300]}")
         return res
 
     def _switch_left_menus(self, path, sleep=0.5):

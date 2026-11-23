@@ -133,16 +133,15 @@ def _bs_query(method_name: str, **kwargs) -> Any:
                 if "用户未登录" in last_error or "you don't login" in last_error.lower():
                     # 核心修复：如果发现未登录，尝试重新登录并重试
                     from .baostock_fetcher import BaostockFetcher
-                    import os
                     print(f"  [PID {os.getpid()}] ⚠ 检测到会话失效，正在重新登录...")
-                    if BaostockFetcher._bs_login():
+                    if BaostockFetcher._bs_login(force=True):
                         continue # 重新循环，执行 method(**kwargs)
                 
                 if "接收数据异常" in last_error or "网络接收错误" in last_error or "10001001" in last_error:
                     print(f"  ⚠ {method_name} 第 {attempt+1} 次失败: {last_error}，正在重试...")
                     try:
                         from .baostock_fetcher import BaostockFetcher
-                        BaostockFetcher._bs_login()
+                        BaostockFetcher._bs_login(force=True)
                     except Exception:
                         pass
                     time.sleep(2 ** attempt)
@@ -165,7 +164,7 @@ def _bs_query(method_name: str, **kwargs) -> Any:
                 try:
                     from .baostock_fetcher import BaostockFetcher
                     print(f"  [PID {os.getpid()}] ⚠ 检测到 socket 断连，正在重新登录...")
-                    BaostockFetcher._bs_login()
+                    BaostockFetcher._bs_login(force=True)
                 except Exception as login_err:
                     print(f"  ⚠ 重新登录失败: {login_err}")
             if attempt < max_retries - 1:

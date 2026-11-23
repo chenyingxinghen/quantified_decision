@@ -170,6 +170,152 @@ class AutoTrader:
             logger.error(f"获取持仓失败: {e}")
             return None
 
+    @staticmethod
+    def _all_rows_blank(rows: List[Dict]) -> bool:
+        """grid 只读到表头和空占位行时视为查询失败，不能当成「当日无记录」。
+
+        2026-11-17 实测：收盘后「当日委托」页读回 2 行全空数据，
+        若当成「无委托」会误导人工补单，造成真正的重复卖出。
+        """
+        if not rows:
+            return False
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for v in row.values():
+                s = str(v).strip()
+                if s and s not in ('0', '0.0', '0.00', '0.0%', 'None'):
+                    return False
+        return True
+
+    def _query_grid(self, attr: str, label: str) -> Optional[List[Dict]]:
+        """通过客户端 UI 读取一个只读 grid。
+
+        返回 None=查询失败（含「只有空行」），[]=确认无记录，list=记录。
+        只切菜单读 grid，绝不点确认/撤单按钮。
+        """
+        if self.dry_run:
+            return []
+        if not self.is_connected:
+            if not self.connect():
+                return None
+        try:
+            rows = getattr(self.user, attr)
+            if not isinstance(rows, list):
+                logger.error(f"{label}返回格式异常: {type(rows).__name__}")
+                return None
+            if self._all_rows_blank(rows):
+                logger.error(f"{label}读回 {len(rows)} 行空数据，判定为查询失败（不是无记录）")
+                return None
+            logger.info(f"UI 查询{label}: {len(rows)} 条")
+            return rows
+        except Exception as e:
+            logger.error(f"UI 查询{label}失败: {e}")
+            return None
+
+    def query_today_entrusts(self) -> Optional[List[Dict]]:
+        """查询当日委托（查询[F4] → 当日委托），只读。"""
+        return self._query_grid('today_entrusts', '当日委托')
+
+    def query_today_trades(self) -> Optional[List[Dict]]:
+        """查询当日成交（查询[F4] → 当日成交），只读。
+
+        收盘后同花顺当日委托页可能只读到空行，当日成交页仍有完整记录，
+        因此核验优先用当日成交作为「委托已提交」的硬证据。
+        """
+        return self._query_grid('today_trades', '当日成交')
+
+    @staticmethod
+    def _entrust_amount(row: Dict) -> int:
+        for key in ('委托数量', '成交数量', '委托股数', '委托量', '数量'):
+            v = row.get(key)
+            if v is None:
+                continue
+            try:
+                return int(float(str(v).replace(',', '').strip()))
+            except (ValueError, TypeError):
+                continue
+        return 0
+
+    @staticmethod
+    def _entrust_matches_side(row: Dict, side: str) -> bool:
+        """方向匹配；字段名各客户端版本不一致，读不到方向时不阻塞。"""
+        direction = ''
+        for key in ('操作', '买卖标志', '交易类别', '委托类别', '方向', '买卖'):
+            v = row.get(key)
+            if v is not None and str(v).strip():
+                direction = str(v).strip()
+                break
+        if not direction:
+            return True
+        upper = direction.upper()
+        if side == 'sell':
+            return ('卖' in direction) or upper in ('S', 'SELL', 'OUT')
+        return ('买' in direction) or upper in ('B', 'BUY', 'IN')
+
+    def _find_entrust_row(self, rows: List[Dict], code6: str, side: str,
+                          amount: int, strict_amount: bool, source: str,
+                          stock_code: str) -> Optional[Dict]:
+        """在一组只读记录里找匹配的委托/成交。"""
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            row_code = str(row.get('证券代码', row.get('股票代码', ''))).strip()
+            if code6 not in row_code:
+                continue
+            status = str(row.get('状态', row.get('委托状态', '')))
+            if any(k in status for k in ('已撤', '撤单', '废单', '无效')):
+                continue
+            if not self._entrust_matches_side(row, side):
+                continue
+            if amount and strict_amount:
+                qty = self._entrust_amount(row)
+                if qty > 0 and qty != int(amount):
+                    continue
+            entrust_no = None
+            for key in ('合同编号', '委托编号', 'entrust_no'):
+                if row.get(key):
+                    entrust_no = str(row[key]).strip()
+                    break
+            logger.info(
+                f"UI 核验命中[{source}]: {stock_code} {side} x{amount} "
+                f"委托号={entrust_no} 状态={status or '-'}"
+            )
+            return {"verified": True, "entrust_no": entrust_no or '-',
+                    "status": status, "source": source, "raw": row}
+        return None
+
+    def verify_entrust(self, stock_code: str, side: str, amount: int = None) -> Dict:
+        """回执未确认时，通过客户端 UI 核验委托是否已提交。
+
+        数据源优先级：当日成交（硬证据，收盘后仍可读）→ 当日委托（含未成交单）。
+        只读核验，绝不重发委托。返回:
+          {"verified": True, "entrust_no": ..., "source": ..., "raw": ...}  已提交
+          {"verified": False, "reason": "query_failed|no_matching_entrust"}  未确认
+        """
+        code6 = str(stock_code)[-6:]
+
+        trades = self.query_today_trades()
+        if trades is not None:
+            hit = self._find_entrust_row(trades, code6, side, amount,
+                                         strict_amount=False, source='ui_today_trades',
+                                         stock_code=stock_code)
+            if hit:
+                return hit
+
+        # 当日委托里找尚未成交的委托；数量严格匹配，避免误认同代码的其它委托
+        entrusts = self.query_today_entrusts()
+        if entrusts is not None:
+            hit = self._find_entrust_row(entrusts, code6, side, amount,
+                                         strict_amount=True, source='ui_today_entrusts',
+                                         stock_code=stock_code)
+            if hit:
+                return hit
+
+        if trades is None and entrusts is None:
+            return {"verified": False, "reason": "query_failed"}
+        return {"verified": False, "reason": "no_matching_entrust"}
+
     def buy(self, stock_code: str, amount: int, price: Optional[float] = None) -> Dict:
         """执行买入指令"""
         logger.info(f"买入: {stock_code} x{amount} @ {price or '市价'}")
@@ -191,6 +337,14 @@ class AutoTrader:
             if isinstance(res, dict):
                 if 'entrust_no' in res or res.get('status') == 'success':
                     return res
+                # 没有明确委托回执：既不能报成功，也不能当成可重发的失败。
+                if res.get('message') in (
+                    'success', 'unknown_no_confirmation', 'unknown_dialog',
+                    'success_but_no_entrust_no',
+                ):
+                    logger.warning(f"买入未取得明确委托回执，标记 unknown: {str(res)[:200]}")
+                    return {"status": "unknown",
+                            "message": str(res.get('content') or res.get('message'))}
                 return {"status": "error", "message": res.get('message', res.get('msg', 'unknown_fail'))}
             return {"status": "unknown", "message": str(res)}
         except Exception as e:
@@ -218,6 +372,14 @@ class AutoTrader:
             if isinstance(res, dict):
                 if 'entrust_no' in res or res.get('status') == 'success':
                     return res
+                # 没有明确委托回执：既不能报成功，也不能当成可重发的失败。
+                if res.get('message') in (
+                    'success', 'unknown_no_confirmation', 'unknown_dialog',
+                    'success_but_no_entrust_no',
+                ):
+                    logger.warning(f"卖出未取得明确委托回执，标记 unknown: {str(res)[:200]}")
+                    return {"status": "unknown",
+                            "message": str(res.get('content') or res.get('message'))}
                 return {"status": "error", "message": res.get('message', res.get('msg', 'unknown_fail'))}
             return {"status": "unknown", "message": str(res)}
         except Exception as e:

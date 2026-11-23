@@ -1083,7 +1083,8 @@ class MLFactorBacktestStrategy(BaseStrategy):
                         db_path: str,
                         top_n: int = 10,
                         lookback_days: int = 500,
-                        criteria: Optional[Dict] = None) -> List[Dict]:
+                        criteria: Optional[Dict] = None,
+                        data_date: Optional[str] = None) -> List[Dict]:
         """
         实盘选股入口，完全复用 generate_signals 逻辑，保证与回测一致。
 
@@ -1092,8 +1093,40 @@ class MLFactorBacktestStrategy(BaseStrategy):
         """
         import sqlite3
         from datetime import datetime, timedelta
+        from config.baostock_config import COVERAGE_ACTIVE_WINDOW_DAYS
 
         today = datetime.now().strftime('%Y-%m-%d')
+        as_of_date = data_date or today
+        active_start = (datetime.strptime(as_of_date, '%Y-%m-%d')
+                        - timedelta(days=COVERAGE_ACTIVE_WINDOW_DAYS)).strftime('%Y-%m-%d')
+
+        if data_date is not None:
+            from core.automation.execution_controller import DataFreshnessError, AUTO_MIN_DATA_COVERAGE
+
+            conn = sqlite3.connect(db_path)
+            try:
+                active_codes = [row[0] for row in conn.execute(
+                    'SELECT DISTINCT code FROM daily_data WHERE date >= ? AND date <= ?',
+                    (active_start, data_date),
+                )]
+            finally:
+                conn.close()
+            fresh_factors = 0
+            for code in active_codes:
+                dates = self._factor_dates_cache.get(code)
+                if dates is not None and len(dates):
+                    factor_date = str(dates[-1])[:10]
+                else:
+                    cached = self._load_factors_from_cache(code)
+                    factor_date = (pd.to_datetime(cached['date']).max().strftime('%Y-%m-%d')
+                                   if cached is not None and not cached.empty and 'date' in cached else None)
+                if factor_date == data_date:
+                    fresh_factors += 1
+            if not active_codes or fresh_factors / len(active_codes) < AUTO_MIN_DATA_COVERAGE:
+                raise DataFreshnessError(
+                    f'因子缓存过期或更新不完整: 需要 {data_date}，'
+                    f'覆盖 {fresh_factors}/{len(active_codes)}，要求至少 {AUTO_MIN_DATA_COVERAGE:.0%}'
+                )
 
         # --- 构造轻量 LiveMarketData 适配器 ---
         class LiveMarketData:
@@ -1108,8 +1141,9 @@ class MLFactorBacktestStrategy(BaseStrategy):
             def _load(self, code: str) -> Optional[pd.DataFrame]:
                 if code in self._cache:
                     return self._cache[code]
-                end_date = datetime.now().strftime('%Y-%m-%d')
-                start_date = (datetime.now() - timedelta(days=self._lookback_days)).strftime('%Y-%m-%d')
+                end_date = as_of_date
+                start_date = (datetime.strptime(as_of_date, '%Y-%m-%d')
+                              - timedelta(days=self._lookback_days)).strftime('%Y-%m-%d')
                 try:
                     conn = sqlite3.connect(self._db_path)
                     df = pd.read_sql_query(
@@ -1155,8 +1189,8 @@ class MLFactorBacktestStrategy(BaseStrategy):
                 try:
                     conn = sqlite3.connect(self._db_path)
                     rows = pd.read_sql_query(
-                        "SELECT DISTINCT code FROM daily_data WHERE date >= date('now', '-30 days')",
-                        conn
+                        'SELECT DISTINCT code FROM daily_data WHERE date >= ? AND date <= ?',
+                        conn, params=(active_start, as_of_date),
                     )
                     conn.close()
                     self._codes = rows['code'].tolist()
@@ -1171,15 +1205,32 @@ class MLFactorBacktestStrategy(BaseStrategy):
         
         # 调用信号生成逻辑，显式传递 criteria
         # 内部会优先使用传入的 criteria 进行筛选，且不使用 sc 中的默认覆盖值
-        signals = self.generate_signals(today, market_data, portfolio_state, 
+        signals = self.generate_signals(as_of_date, market_data, portfolio_state,
                                         criteria=criteria)
 
         # 转换为与 select_stocks 兼容的字典格式
         results = []
         # signals 已经是经过排序和 top_n 截取的了 (通过 available_slots)
         for sig in signals:
+            dates = self._factor_dates_cache.get(sig.stock_code)
+            if dates is not None and len(dates):
+                factor_date = str(dates[-1])[:10]
+            else:
+                factors = self._get_factors(sig.stock_code, None, as_of_date)
+                factor_date = (pd.to_datetime(factors['date'].iloc[-1]).strftime('%Y-%m-%d')
+                               if factors is not None and not factors.empty else None)
+            bar = market_data.get_bar(sig.stock_code)
+            bar_date = str(bar.get('date', ''))[:10] if bar else None
+            if data_date is not None and (bar_date != data_date or factor_date != data_date):
+                raise DataFreshnessError(
+                    f'{sig.stock_code} 候选数据日期不符: 需要 {data_date}，'
+                    f'行情={bar_date}，因子={factor_date}'
+                )
             results.append({
                 'stock_code': sig.stock_code,
+                'signal_date': today,
+                'data_date': bar_date,
+                'factor_date': factor_date,
                 'confidence': sig.confidence,
                 'current_price': sig.price,
                 'stop_loss': sig.stop_loss,

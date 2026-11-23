@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 import subprocess
+import signal
 from datetime import datetime, timedelta
 
 # 添加项目根目录到路径
@@ -17,6 +18,8 @@ logger.setLevel(logging.INFO)
 ch = logging.StreamHandler()
 ch.setFormatter(logging.Formatter('%(asctime)s - %(name)s - %(levelname)s - %(message)s'))
 logger.addHandler(ch)
+
+DAILY_UPDATE_TIMEOUT_SECONDS = 12 * 60 * 60
 
 def auto_fill_paper_trading_prices():
     """
@@ -104,6 +107,14 @@ def verify_daily_update():
                 "AND (SELECT MAX(date) FROM daily_data d WHERE d.code = s.code) < ?",
                 (target, window_start, target),
             ).fetchone()[0]
+            missing_rows = dconn.execute(
+                "SELECT latest.code, latest.md, s.last_daily_sync "
+                "FROM (SELECT code, MAX(date) AS md FROM daily_data GROUP BY code) latest "
+                "LEFT JOIN meta.sync_status s ON s.code = latest.code "
+                "WHERE latest.md >= ? AND latest.md < ? "
+                "ORDER BY latest.code LIMIT 20",
+                (window_start, target),
+            ).fetchall() if missing else []
             qrow = dconn.execute("SELECT count FROM meta.api_quota WHERE date = ?", (target,)).fetchone()
             quota_used = qrow[0] if qrow else 0
         finally:
@@ -116,9 +127,15 @@ def verify_daily_update():
                 + (f" | 剔除长期停牌 {stale_excluded} 只" if stale_excluded else "")
             )
             logger.warning(
-                "部分股票未更新到目标交易日（多为 Baostock 返回空/被拉黑）；"
-                "下次增量运行会以 MAX(date) 为起点自动回填（前提：当时未被拉黑）。"
+                "请结合更新明细排查网络失败、空返回或短期停牌；"
+                "下次增量运行仍会以 MAX(date) 为起点尝试回填，不伪造同步状态。"
             )
+            if missing_rows:
+                details = "; ".join(
+                    f"{code}(MAX(date)={last_date}, sync={last_sync or '未记录'})"
+                    for code, last_date, last_sync in missing_rows
+                )
+                logger.warning(f"缺失股票明细（最多20只）: {details}")
         else:
             # 注意：变量名是 tot（total 从未定义过 —— 旧代码在这里会抛 NameError，
             # 于是"覆盖完整"的那天只会看到一条"更新校验失败"，成功路径从未生效过）
@@ -131,8 +148,25 @@ def verify_daily_update():
         logger.error(f"更新校验失败（不影响数据写入）: {e}")
 
 
+def _terminate_daily_update_process(process):
+    try:
+        if os.name == 'nt':
+            subprocess.run(['taskkill', '/PID', str(process.pid), '/T', '/F'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.STDOUT, check=True, timeout=30)
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+    except (subprocess.CalledProcessError, ProcessLookupError):
+        if process.poll() is None:
+            raise
+    finally:
+        if process.poll() is None:
+            process.kill()
+        process.wait(timeout=30)
+
+
 def _run_daily_data_update():
-    """隔离更新脚本的全局流/socket 设置，并为 Windows worker 提供有效标准句柄。"""
+    """隔离更新进程并限制运行时长，超时清理整棵进程树。"""
     project_root = get_project_root()
     log_dir = os.path.join(project_root, 'diagnose_output')
     os.makedirs(log_dir, exist_ok=True)
@@ -141,16 +175,27 @@ def _run_daily_data_update():
     env = os.environ.copy()
     env['PYTHONIOENCODING'] = 'utf-8'
     env['PYTHONUNBUFFERED'] = '1'
+    env['QUANT_DAILY_UPDATE_LOG'] = log_path
     command = [sys.executable, '-u', os.path.join(project_root, 'scripts', 'update_daily_data.py')]
     # 在创建进程时重定向，而不是修改后端的 fd 1；stderr 和 spawn worker 也落盘。
     # 显式传 stdin，避免后台启动的 Windows 后端继承无效的控制台输入句柄。
     with open(log_path, 'a', encoding='utf-8') as log_file:
+        process = subprocess.Popen(command, cwd=project_root, env=env,
+                                   stdin=subprocess.DEVNULL, stdout=log_file,
+                                   stderr=subprocess.STDOUT,
+                                   start_new_session=os.name != 'nt')
+        logger.info(f"每日更新进程 PID={process.pid}，运行上限 {DAILY_UPDATE_TIMEOUT_SECONDS / 3600:g} 小时")
         try:
-            subprocess.run(command, cwd=project_root, env=env,
-                           stdin=subprocess.DEVNULL, stdout=log_file,
-                           stderr=subprocess.STDOUT, check=True)
-        except subprocess.CalledProcessError as e:
-            raise RuntimeError(f"每日更新进程退出码 {e.returncode}，详见 {log_path}") from e
+            returncode = process.wait(timeout=DAILY_UPDATE_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired as e:
+            logger.error(f"每日更新进程 PID={process.pid} 超时，终止更新进程树，详见 {log_path}")
+            _terminate_daily_update_process(process)
+            raise RuntimeError(
+                f"每日更新超过 {DAILY_UPDATE_TIMEOUT_SECONDS:g} 秒，已终止更新进程树，详见 {log_path}"
+            ) from e
+        if returncode != 0:
+            error = subprocess.CalledProcessError(returncode, command)
+            raise RuntimeError(f"每日更新进程退出码 {returncode}，详见 {log_path}") from error
     return log_path
 
 
@@ -179,13 +224,8 @@ async def daily_data_update_job():
 scheduler = AsyncIOScheduler(timezone="Asia/Shanghai")
 
 def start_scheduler():
-    # Schedule to run from Monday to Friday at 19:00
-    # 市场在周末及节假日通常不更新，这里只针对工作日设定单次触发
+    # 保持单实例，超时清理更新进程树后释放名额，避免并发更新争抢会话和数据库。
     trigger = CronTrigger(day_of_week="mon-fri", hour=18, minute=30, timezone="Asia/Shanghai")
-    # max_instances=1 是 APScheduler 默认值，这里显式写出来提醒：
-    # 一旦某次任务挂起（过去因 baostock 无响应永久阻塞过 12 天），
-    # 之后每个交易日的定时都会被 skip。已用 socket 默认超时堵住这个根因，
-    # 若再出现长时间挂起，日志里的耗时行会直接暴露。
     scheduler.add_job(daily_data_update_job, trigger, id="daily_data_update",
                       replace_existing=True, max_instances=1, coalesce=True,
                       misfire_grace_time=3600)

@@ -29,6 +29,8 @@ BS_SESSION_LOCK_TIMEOUT = 3600.0
 def _acquire_bs_session_lock(timeout: float = BS_SESSION_LOCK_TIMEOUT) -> int:
     """阻塞获取跨进程 baostock 会话锁，返回锁文件 fd；超时抛 TimeoutError。"""
     global _BS_LOCK_FD
+    if _BS_LOCK_FD is not None:
+        return _BS_LOCK_FD
     fd = os.open(_BS_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o644)
     os.lseek(fd, 0, os.SEEK_SET)
     deadline = time.time() + timeout
@@ -80,6 +82,52 @@ def _release_bs_session_lock():
         except Exception:
             pass
         _BS_LOCK_FD = None
+
+
+class _EofGuardSocket:
+    def __init__(self, connection):
+        self._connection = connection
+
+    def recv(self, *args, **kwargs):
+        data = self._connection.recv(*args, **kwargs)
+        if not data:
+            raise ConnectionError('Baostock socket closed before response completed')
+        return data
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+def _install_bs_eof_guard():
+    from baostock.common import context
+    from baostock.util.socketutil import SocketUtil
+
+    original_connect = SocketUtil.connect
+
+    def connect(self):
+        original_connect(self)
+        connection = getattr(context, 'default_socket', None)
+        if connection is not None:
+            # SDK 的 recv 循环不检查 EOF，空返回必须变成它能捕获的异常。
+            context.default_socket = _EofGuardSocket(connection)
+
+    SocketUtil.connect = connect
+
+
+_install_bs_eof_guard()
+
+
+def _close_bs_socket():
+    from baostock.common import context
+
+    connection = getattr(context, 'default_socket', None)
+    try:
+        if connection is not None:
+            connection.close()
+    except OSError:
+        pass
+    finally:
+        context.default_socket = None
 
 
 class BaostockFetcher:
@@ -149,15 +197,18 @@ class BaostockFetcher:
             raise last_err
     
     @classmethod
-    def _bs_login(cls) -> bool:
+    def _bs_login(cls, force: bool = False) -> bool:
         """登录 baostock（含跨进程会话锁，保证全机器同时仅 1 个会话）"""
-        if not cls._global_bs_logged_in:
+        if force or not BaostockFetcher._global_bs_logged_in:
             # 先拿跨进程锁，再登录；锁在 logout() 时释放
             _acquire_bs_session_lock()
             try:
+                BaostockFetcher._global_bs_logged_in = False
+                if force:
+                    _close_bs_socket()
                 lg = bs.login()
                 if lg.error_code == '0':
-                    cls._global_bs_logged_in = True
+                    BaostockFetcher._global_bs_logged_in = True
                     print(f"Baostock 登录成功 (PID: {os.getpid()})")
                     # 登录本身也是一次 API 调用，纳入每日配额计数（仅计数，不拦截登录）
                     try:
@@ -167,12 +218,15 @@ class BaostockFetcher:
                         pass
                 else:
                     print(f"Baostock 登录失败 (PID: {os.getpid()}): {lg.error_msg}")
+                    _close_bs_socket()
                     _release_bs_session_lock()  # 登录失败同样要释放锁
                     return False
             except Exception:
+                BaostockFetcher._global_bs_logged_in = False
+                _close_bs_socket()
                 _release_bs_session_lock()  # 异常时释放锁，避免死锁
                 raise
-        return cls._global_bs_logged_in
+        return BaostockFetcher._global_bs_logged_in
     
     def close(self):
         """关闭数据库连接 (不注销 baostock，由管理器统一注销)"""
@@ -180,14 +234,19 @@ class BaostockFetcher:
             self._conn.close()
             self._conn = None
     
-    def logout(self):
+    @classmethod
+    def logout(cls):
         """显式注销 baostock（释放跨进程会话锁）"""
-        if BaostockFetcher._global_bs_logged_in:
-            bs.logout()
+        try:
+            if BaostockFetcher._global_bs_logged_in:
+                bs.logout()
+                print("Baostock 已注销")
+        finally:
             BaostockFetcher._global_bs_logged_in = False
-            print("Baostock 已注销")
-        # 无论是否曾登录，都确保锁被释放（幂等）
-        _release_bs_session_lock()
+            try:
+                _close_bs_socket()
+            finally:
+                _release_bs_session_lock()
     
     def init_database(self):
         """初始化数据库表结构"""

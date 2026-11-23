@@ -22,14 +22,14 @@ class ModelConfig:
 
     # ── LightGBM Ranking 配置 ─────────────────────────────────────────────
     LIGHTGBM_PARAMS: Dict[str, Any] = {
-        'n_estimators': 100,
-        'num_leaves': 40,
-        'learning_rate': 0.05,
+        'n_estimators': 120,
+        'num_leaves': 32,
+        'learning_rate': 0.08,
 
-        'min_child_weight': 100,
-        'min_gain_to_split': 10.01, # 最小分裂增益，剪掉无意义的分裂
-        'reg_alpha': 15,          # L1 正则，促进稀疏性
-        'reg_lambda': 15,         # L2 正则，平滑权重
+        'min_child_weight': 150,
+        'min_gain_to_split': 8.01, # 最小分裂增益，剪掉无意义的分裂
+        'reg_alpha': 2,          # L1 正则，促进稀疏性
+        'reg_lambda': 2,         # L2 正则，平滑权重
 
         'subsample': 0.8,
         'colsample_bytree': 0.8,
@@ -40,7 +40,7 @@ class ModelConfig:
         'metric': 'ndcg',
 
         'eval_at': [5,20],
-        'lambdarank_truncation_level': 100,
+        'lambdarank_truncation_level': 50,
         'label_gain': [i for i in range(n_bins)],
 
         # 'early_stopping_rounds': 0,

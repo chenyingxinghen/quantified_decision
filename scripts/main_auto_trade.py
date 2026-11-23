@@ -26,13 +26,16 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from core.automation.trader_interface import AutoTrader
-from core.automation.execution_controller import ExecutionController
+from core.automation.execution_controller import (
+    ExecutionController, numpy_json_default, DataFreshnessError,
+    check_market_data_freshness, check_buy_signal_freshness,
+)
 from config.automation_config import (
     AUTO_MIN_CONFIDENCE, AUTO_TOP_N, MAX_POSITIONS_AUTO,
     BUY_WINDOW_START, BUY_WINDOW_END, SELL_WINDOW_START, SELL_WINDOW_END,
     DRY_RUN
 )
-from config.baostock_config import SYSTEM_DATA_DIR
+from config.baostock_config import SYSTEM_DATA_DIR, DATABASE_PATH
 
 # 信号存档目录
 SIGNALS_DIR = os.path.join(SYSTEM_DATA_DIR, "automation", "signals")
@@ -60,8 +63,10 @@ def save_signals_to_file(signals: List[Dict]):
     
     try:
         # 1. 保存到日文件
+        daily_json = json.dumps(signals, ensure_ascii=False, indent=4,
+                                default=numpy_json_default)
         with open(daily_file_path, 'w', encoding='utf-8') as f:
-            json.dump(signals, f, ensure_ascii=False, indent=4)
+            f.write(daily_json)
         logger.info(f"今日信号已存档至: {daily_file_path}")
         
         # 2. 更新统一信号库
@@ -82,6 +87,8 @@ def save_signals_to_file(signals: List[Dict]):
             unified_signal = {
                 "stock_code": stock_code,
                 "signal_date": today_date_str,
+                "data_date": signal.get('data_date'),
+                "factor_date": signal.get('factor_date'),
                 "confidence": signal["confidence"],
                 "current_price": signal["current_price"],
                 "stop_loss": signal["stop_loss"],
@@ -103,6 +110,8 @@ def save_signals_to_file(signals: List[Dict]):
             # 添加信号记录
             unified_data["by_stock_code"][stock_code]["signals"].append({
                 "signal_date": today_date_str,
+                "data_date": signal.get('data_date'),
+                "factor_date": signal.get('factor_date'),
                 "confidence": signal["confidence"],
                 "current_price": signal["current_price"],
                 "stop_loss": signal["stop_loss"],
@@ -110,8 +119,10 @@ def save_signals_to_file(signals: List[Dict]):
             })
         
         # 保存更新后的统一信号库
+        unified_json = json.dumps(unified_data, ensure_ascii=False, indent=4,
+                                  default=numpy_json_default)
         with open(unified_file_path, 'w', encoding='utf-8') as f:
-            json.dump(unified_data, f, ensure_ascii=False, indent=4)
+            f.write(unified_json)
         logger.info(f"统一信号库已更新: {unified_file_path}")
         
     except Exception as e:
@@ -126,6 +137,7 @@ def load_signals_from_file() -> Optional[List[Dict]]:
         try:
             with open(file_path, 'r', encoding='utf-8') as f:
                 signals = json.load(f)
+            check_buy_signal_freshness(signals, DATABASE_PATH, datetime.now())
             logger.info(f"成功从本地存档加载今日信号 ({today_str})，共 {len(signals)} 条。")
             return signals
         except Exception as e:
@@ -136,10 +148,15 @@ def get_latest_signals() -> List[Dict]:
     """
     获取今日信号。直接复用 MLFactorBacktestStrategy，保证与回测逻辑完全一致。
     """
+    try:
+        data_date = check_market_data_freshness(DATABASE_PATH, datetime.now())
+    except DataFreshnessError as e:
+        logger.error(f"数据时效检查未通过，停止生成买入信号: {e}")
+        return []
+
     from config.automation_config import (AUTO_MODEL_PATH, AUTO_NORM_STATS_PATH,
                                          AUTO_TOP_N, AUTO_ENSEMBLE_MODEL_PATHS)
     from core.backtest.strategies.ml_factor_strategy import MLFactorBacktestStrategy
-    from config.baostock_config import DATABASE_PATH
     from scripts.select_stocks import (
         _update_factor_cache_incremental, get_all_stock_codes,
         load_model_feature_names, resolve_production_cache_dir,
@@ -168,7 +185,8 @@ def get_latest_signals() -> List[Dict]:
         )
         logger.info(f"因子缓存更新完成，覆盖 {len(all_codes)} 只股票。")
     except Exception as e:
-        logger.warning(f"因子缓存更新失败，将使用旧缓存继续: {e}", exc_info=True)
+        logger.error(f"因子缓存更新失败，停止生成买入信号: {e}", exc_info=True)
+        return []
 
     try:
         if AUTO_ENSEMBLE_MODEL_PATHS:
@@ -212,15 +230,19 @@ def get_latest_signals() -> List[Dict]:
             'apply_filter': getattr(automation_config, 'AUTO_APPLY_FILTER', sc.ENABLE_FUNDAMENTAL_FILTER)
         }
         
-        results = strategy.select_for_live(
-            db_path=DATABASE_PATH,
-            top_n=AUTO_TOP_N,
-            criteria=criteria
-        )
-        strategy.cleanup()
+        try:
+            results = strategy.select_for_live(
+                db_path=DATABASE_PATH,
+                top_n=AUTO_TOP_N,
+                criteria=criteria,
+                data_date=data_date,
+            )
+        finally:
+            strategy.cleanup()
 
         logger.info(f"信号获取完成，共 {len(results)} 只。")
         if results:
+            check_buy_signal_freshness(results, DATABASE_PATH, datetime.now())
             save_signals_to_file(results)
         return results
     except Exception as e:
@@ -345,8 +367,7 @@ def main_loop():
         else:
             logger.info("当前未到 09:00 或已收盘，等待定时任务自动生成。")
     
-    if signals:
-        controller.set_buy_signals(signals)
+    controller.set_buy_signals(signals or [])
 
     scheduler = BlockingScheduler()
 
@@ -354,8 +375,7 @@ def main_loop():
         """定时任务：收盘后或盘前获取最新信号"""
         logger.info("=== 获取今日选股信号 ===")
         sigs = get_latest_signals()
-        if sigs:
-            controller.set_buy_signals(sigs)
+        controller.set_buy_signals(sigs)
 
     def job_execute_buys():
         """定时任务：执行买入"""

@@ -78,6 +78,9 @@ AUTO_MIN_CONFIDENCE = 0.0
 # 每次选股最多产生多少信号（top_n），与 MAX_POSITIONS_AUTO 相同时最精准
 AUTO_TOP_N = MAX_POSITIONS_AUTO
 
+# 少量停牌允许缺 bar，但局部更新不能冒充全市场更新完成。
+AUTO_MIN_DATA_COVERAGE = 0.98
+
 # 信号历史记录保存路径
 
 

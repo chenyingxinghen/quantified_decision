@@ -3,19 +3,20 @@
 """
 全市场数据增量更新脚本 (Baostock 版)
 
-一次跑完日常所需的四类数据，顺序**有依赖**，不要随意调换：
+一次跑完日常所需的五类数据，顺序**有依赖**，不要随意调换：
 
   1. 个股日频行情      → stock_daily.db
   2. 个股财务基本面    → stock_finance.db
   3. 指数日线 + 货币供应 → index_daily / macro_money_supply
-  4. 因子缓存增量更新  → TrainingConfig.CURRENT_CACHE_DIR
+  4. 行业季频快照      → stock_industry（2026-12-02 并入）
+  5. 因子缓存增量更新  → TrainingConfig.CURRENT_CACHE_DIR
 
-第 3 步必须排在第 4 步之前：指数日线是 idx_* 和部分 msens_* 因子的原料。
+第 3 步必须排在第 5 步之前：指数日线是 idx_* 和部分 msens_* 因子的原料。
 必需指数缺少最新行情日时，不更新因子缓存。
 
-指数/货币供应的落库逻辑原本在独立的 scripts/ingest_index_and_macro.py，
-2026-08-22 并入本脚本 —— 它本就是"每日数据更新"的一部分，单独放一个脚本
-只会让人忘记跑它。
+原本独立的落库脚本（ingest_index_and_macro.py / update_industry.py）已先后
+并入本流程 —— 它们本就是"每日数据更新"的一部分，单独放一个脚本
+只会让人忘记跑它（行业表曾因此停在 2026-03-23 长达 8 个月）。
 
 沿用 E10 预告落库的三条纪律：
   1. 探针先行：接口空返回 = 登录/配额/接口坏，立即中止，不写任何进度；
@@ -404,8 +405,8 @@ def _run_index_and_macro_step(do_index, do_money, start, *, index_end, increment
 
 
 def update_all_stocks(incremental=True, workers=None, start_date=None, end_date="2030-01-01",
-                      do_index=True, do_money=True, index_start='2005-01-01'):
-    """更新所有股票数据 + 指数/货币供应 + 因子缓存。
+                      do_index=True, do_money=True, do_industry=True, index_start='2005-01-01'):
+    """更新所有股票数据 + 指数/货币供应 + 行业季频 + 因子缓存。
 
     外面套两层护栏（2026-09-23 事故后加）：
       * ``_socket_timeout``  —— 防止 baostock 无响应时永久阻塞；
@@ -417,12 +418,12 @@ def update_all_stocks(incremental=True, workers=None, start_date=None, end_date=
             _update_all_stocks_impl(incremental=incremental, workers=workers,
                                     start_date=start_date, end_date=end_date,
                                     do_index=do_index, do_money=do_money,
-                                    index_start=index_start)
+                                    do_industry=do_industry, index_start=index_start)
             return log_path
 
 
 def _update_all_stocks_impl(incremental=True, workers=None, start_date=None, end_date="2030-01-01",
-                            do_index=True, do_money=True, index_start='2005-01-01'):
+                            do_index=True, do_money=True, do_industry=True, index_start='2005-01-01'):
     if workers is None:
         workers = config.WORKERS_NUM
 
@@ -448,7 +449,22 @@ def _update_all_stocks_impl(incremental=True, workers=None, start_date=None, end
     else:
         print("\n--- 第三步: 跳过指数/货币供应 (--skip-index / --skip-money) ---")
 
-    print("\n--- 第四步: 更新选股因子缓存 ---")
+    if do_industry:
+        print("\n--- 第四步: 同步行业季频快照 ---")
+        try:
+            from scripts.update_industry import main as update_industry_main
+            # 增量模式：只补缺失的季末快照，已有季度跳过；单次失败记日志不中断整批。
+            rc = update_industry_main([])
+            if rc != 0:
+                print(f'[警告] 行业快照未完全成功（rc={rc}），已同步的行情不受影响')
+        except Exception as e:
+            import traceback
+            print(f"[警告] 行业快照更新未完成，已同步的行情不受影响: {e}")
+            traceback.print_exc()
+    else:
+        print("\n--- 第四步: 跳过行业快照 (--skip-industry) ---")
+
+    print("\n--- 第五步: 更新选股因子缓存 ---")
     try:
         from scripts.select_stocks import _update_factor_cache_incremental, get_all_stock_codes
 
@@ -481,6 +497,8 @@ def main():
                         help='跳过指数日线落库（idx_* 因子的原料，日常不要跳）')
     parser.add_argument('--skip-money', action='store_true',
                         help='跳过货币供应月度落库')
+    parser.add_argument('--skip-industry', action='store_true',
+                        help='跳过行业季频快照落库（行业停更 8 个月的教训：日常不要跳）')
     parser.add_argument('--index-start', type=str, default='2005-01-01',
                         help='指数/货币供应起始界限；指数默认只补缺口，--full 可重刷区间')
     special = parser.add_mutually_exclusive_group()
@@ -528,6 +546,7 @@ def main():
                           start_date=args.start, end_date=args.end,
                           do_index=not args.skip_index,
                           do_money=not args.skip_money,
+                          do_industry=not args.skip_industry,
                           index_start=args.index_start)
     return 0
 

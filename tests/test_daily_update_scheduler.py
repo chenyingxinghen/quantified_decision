@@ -111,7 +111,7 @@ class DailyUpdateTests(unittest.TestCase):
         self.assertEqual(socket.getdefaulttimeout(), old_timeout)
         self.updater._update_all_stocks_impl.assert_called_once_with(
             incremental=True, workers=None, start_date=None, end_date='2030-01-01',
-            do_index=True, do_money=True, index_start='2005-01-01',
+            do_index=True, do_money=True, do_industry=True, index_start='2005-01-01',
         )
 
     def test_log_open_failure_is_not_reported_as_success(self):

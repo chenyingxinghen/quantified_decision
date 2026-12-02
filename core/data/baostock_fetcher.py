@@ -469,15 +469,22 @@ class BaostockFetcher:
                     update_time TEXT
                 )
             ''')
-            # 基础股票行业缓存
+            # 基础股票行业缓存（季频快照历史）
+            #
+            # 2026-12-02：主键由 code 单独改为 (code, update_date)。
+            # 原设计是「单日快照」——INSERT OR REPLACE 按 code 覆盖，历史无法留存。
+            # baostock query_stock_industry(date=...) 实测支持历史回溯（2015 年可取），
+            # 因此按季频落库、保留 update_date 维度，行业归属变更才成为可 PIT 对齐的一手数据。
+            # 现有调用方（_get_stock_industry_from_db）默认只返回最新快照，行为不变。
             conn.execute('''
                 CREATE TABLE IF NOT EXISTS stock_industry (
-                    code TEXT PRIMARY KEY,
+                    code TEXT,
                     update_date TEXT,
                     stock_name TEXT,
                     industry TEXT,
                     industry_classification TEXT,
-                    update_time TEXT
+                    update_time TEXT,
+                    PRIMARY KEY (code, update_date)
                 )
             ''')
             # 低频数据集的「本期已检查」标记（复权因子等）。
@@ -624,18 +631,48 @@ class BaostockFetcher:
         cursor.executemany(sql, rows)
         self.safe_commit()
 
-    def _get_stock_industry_from_db(self) -> pd.DataFrame:
-        """从元数据库获取股票行业信息"""
+    def _get_stock_industry_from_db(self, as_of: str = None) -> pd.DataFrame:
+        """从元数据库获取股票行业信息。
+
+        默认只返回**最新一期快照**（每只股票一行），与历史行为完全一致：
+        现有调用方拿到 code→industry 映射后 drop_duplicates('code')，对单行无影响。
+
+        ``as_of`` 传 YYYY-MM-DD 时返回 <= 该日的最近一期快照，用于 PIT 对齐；
+        返回列不变，仍含 update_date，调用方据此判断实际数据日期。
+        """
         try:
-            query = "SELECT code, update_date, stock_name, industry, industry_classification FROM meta.stock_industry"
-            df = pd.read_sql_query(query, self.conn)
+            if as_of:
+                query = """
+                    SELECT code, update_date, stock_name, industry, industry_classification
+                    FROM meta.stock_industry
+                    WHERE update_date <= ?
+                      AND update_date = (SELECT MAX(update_date) FROM meta.stock_industry
+                                         WHERE update_date <= ?)
+                """
+                df = pd.read_sql_query(query, self.conn, params=(as_of, as_of))
+            else:
+                query = """
+                    SELECT code, update_date, stock_name, industry, industry_classification
+                    FROM meta.stock_industry
+                    WHERE update_date = (SELECT MAX(update_date) FROM meta.stock_industry)
+                """
+                df = pd.read_sql_query(query, self.conn)
             return df
-        except:
+        except Exception:
             return pd.DataFrame()
 
     def _save_stock_industry_to_db(self, df: pd.DataFrame):
-        """将股票行业信息保存到元数据库"""
+        """将某一期行业快照保存到元数据库。
+
+        复合主键 (code, update_date) 下 INSERT OR REPLACE 只覆盖同一期的同一只股票，
+        不会抹掉其它季度历史。写入方必须保证 df 内 update_date 单一且非空——
+        混期写入会让「最新快照」的 MAX(update_date) 语义失效。
+        """
         if df.empty: return
+        if 'update_date' not in df.columns or df['update_date'].isna().any():
+            raise ValueError('行业快照缺 update_date，拒绝写入（会破坏季频历史语义）')
+        if df['update_date'].nunique() != 1:
+            raise ValueError(f'一次写入只能包含一期快照，实际 {df["update_date"].nunique()} 期')
         cursor = self.conn.cursor()
         now_str = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 

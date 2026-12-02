@@ -275,16 +275,18 @@ class AutomationPersistenceTests(unittest.TestCase):
     def test_missing_or_malformed_offline_calendar_fails_closed(self):
         self.calendar_loader.cache_clear()
         self.addCleanup(self.calendar_loader.cache_clear)
-        with patch.object(self.execution.importlib.util, 'find_spec', return_value=None):
-            with self.assertRaisesRegex(self.execution.DataFreshnessError, '缺少本地'):
-                self.calendar_loader()
-        spec = types.SimpleNamespace(origin=str(self.root / 'akshare' / '__init__.py'))
-        with patch.object(self.execution.importlib.util, 'find_spec', return_value=spec):
-            with self.assertRaisesRegex(self.execution.DataFreshnessError, '无法读取'):
-                self.calendar_loader()
-            with patch.object(Path, 'read_text', return_value='["not-a-date"]'):
-                with self.assertRaises(self.execution.DataFreshnessError):
-                    self.calendar_loader()
+        # 日历源改为本地 index_daily：数据库不存在 / 表为空均须 fail-closed。
+        # setUp 把 _load_trade_calendar patch 成固定元组，这里临时还原真实实现。
+        real_module = load_module(PROJECT_ROOT / 'core' / 'automation' / 'execution_controller.py')
+        real_loader = real_module._load_trade_calendar
+        real_loader.cache_clear()
+        with self.assertRaisesRegex(real_module.DataFreshnessError, '无法读取本地交易日历'):
+            real_loader(str(self.root / 'nonexistent.db'))
+        empty_db = self.root / 'empty_calendar.db'
+        with contextlib.closing(sqlite3.connect(empty_db)) as conn:
+            conn.execute('CREATE TABLE index_daily(code TEXT, date TEXT)')
+        with self.assertRaisesRegex(real_module.DataFreshnessError, '本地交易日历为空'):
+            real_loader(str(empty_db))
 
     def test_complete_daily_and_index_data_passes(self):
         self.assertEqual(self.execution.check_market_data_freshness(self.db_path, self.today), self.required)

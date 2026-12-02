@@ -1,97 +1,26 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""
-阶段0 市场级数据源探针 v2（只读，不落库）
-========================================
+"""阶段0 市场级数据源探针 —— 已废弃（2026-12-02）。
 
-在写落库脚本之前，验证四类市场级数据的可用性：
-  1. 北向资金净流入（沪深港通）—— stock_hsgt_hist_em / stock_hsgt_fund_flow_summary_em
-  2. 融资融券余额（两融）—— stock_margin_sse / stock_margin_szse
-  3. 股指期货升贴水（IF/IH/IC/IM 主力 vs 现货指数）—— futures_main_sina
-  4. 宏观利率（SHIBOR / LPR / 国债收益率）—— macro_china_shibor_all / macro_china_lpr / bond_zh_us_rate
+原实现依赖 akshare 探测北向资金/两融/期指升贴水/宏观利率四类数据源。
+随 akshare 依赖整体移除（交易日历已改从本地 index_daily 读取），本探针
+不再有可用依赖，且 phase0 结论已归档于 TRAINING_ITERATIONS.detail.md。
 
-每类输出：接口名、返回行数、历史起点/终点、列名、日期粒度、PIT 可用性判断。
+历史结论摘要（供查证，勿据此重新启用 akshare）：
+  - 北向资金日度净流入自 2024-08-19 停披露，已剔除；
+  - 两融/期指/SHIBOR/LPR/国债 5 类源在 2026-08 实测可达；
+  - 市场级列在加性 NAM 里零横截面判别力，生产 T147 未启用 mkt_*。
 
-关键背景（2026-08 现状）：
-- 北向资金日度净流入自 **2024-08-19** 起停披露（沪深港通披露机制调整，
-  改为仅季度披露持股）。历史数据应可查到 2024-08-16。这直接影响：
-  熊市主判窗口 2022-09→2024-08 可用，牛市窗口 2024-08→2026-08 只有前 3 天。
-- 两融余额日频持续披露，2010-03 起。
-- 股指期货：IF 2010-04 上市，IH/IC 2015-04，IM 2022-07。升贴水 = 主力收盘 - 现货 / 现货。
-- 宏观利率：SHIBOR 2006-10 起；LPR 2019-08 起；国债收益率 2002 起。
-
-用法:
-  python scripts/exp/probe_phase0_sources.py [--quick]
+如需重新验证上游数据，请用独立的 akshare 环境（F:/Anaconda/python.exe），
+不要在本项目恢复 akshare 依赖。
 """
 import sys
-import os
-import argparse
-
-PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, PROJECT_ROOT)
 
 
-def probe(name, fn):
-    print(f"\n{'='*70}\n[{name}]")
-    try:
-        df = fn()
-        if df is None or len(df) == 0:
-            print("  -> 空返回")
-            return None
-        cols = list(df.columns)
-        print(f"  行数: {len(df)}  列: {cols[:12]}{'...' if len(cols) > 12 else ''}")
-        # 尝试识别日期列
-        date_col = next((c for c in cols if 'date' in c.lower() or 'time' in c.lower()
-                         or c in ('日期', '时间', '交易日')), None)
-        if date_col:
-            s = df[date_col].astype(str)
-            print(f"  日期列[{date_col}]: {s.iloc[0]} → {s.iloc[-1]}")
-        return df
-    except Exception as e:
-        import traceback
-        print(f"  -> 探针异常: {type(e).__name__}: {e}")
-        traceback.print_exc()
-        return None
-
-
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument('--quick', action='store_true', help='只跑北向+两融两类核心')
-    args = ap.parse_args()
-
-    import akshare as ak
-
-    # ── 1. 北向资金 ──────────────────────────────────────────────────────
-    probe('北向资金·历史净流入(stock_hsgt_hist_em symbol=北向资金)',
-          lambda: ak.stock_hsgt_hist_em(symbol="北向资金"))
-    probe('北向资金·当日资金流向(stock_hsgt_fund_flow_summary_em)',
-          lambda: ak.stock_hsgt_fund_flow_summary_em())
-
-    if args.quick:
-        return
-
-    # ── 2. 融资融券 ──────────────────────────────────────────────────────
-    probe('两融·上交所余额(stock_margin_sse 2020-01-01~2024-08-16)',
-          lambda: ak.stock_margin_sse(start_date="20200101", end_date="20240816"))
-    probe('两融·深交所余额(stock_margin_szse 2020-01-01~2024-08-16)',
-          lambda: ak.stock_margin_szse(start_date="20200101", end_date="20240816"))
-
-    # ── 3. 股指期货升贴水 ────────────────────────────────────────────────
-    for sym, desc in [("IF0", "沪深300期指主力"), ("IH0", "上证50期指主力"),
-                      ("IC0", "中证500期指主力"), ("IM0", "中证1000期指主力")]:
-        probe(f'期指·{desc}({sym}) futures_main_sina 2022-01-01~2024-08-16',
-              lambda s=sym: ak.futures_main_sina(symbol=s, start_date="20220101", end_date="20240816"))
-
-    # ── 4. 宏观利率 ──────────────────────────────────────────────────────
-    probe('宏观·SHIBOR 全历史(macro_china_shibor_all)',
-          lambda: ak.macro_china_shibor_all())
-    probe('宏观·LPR(macro_china_lpr)',
-          lambda: ak.macro_china_lpr())
-    probe('宏观·中美债收益率(bond_zh_us_rate 2015-01-01~)',
-          lambda: ak.bond_zh_us_rate(start_date="20150101"))
-
-    print(f"\n{'='*70}\n探针完成")
+def main() -> int:
+    print('本探针已废弃：akshare 依赖已移除，phase0 结论已归档。')
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

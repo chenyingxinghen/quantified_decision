@@ -27,7 +27,7 @@ import time
 import json
 import logging
 import sqlite3
-import importlib.util
+import contextlib
 from bisect import bisect_left
 from functools import lru_cache
 import numpy as np
@@ -80,20 +80,29 @@ class DataFreshnessError(RuntimeError):
 
 
 @lru_cache(maxsize=1)
-def _load_trade_calendar():
-    # 日历独立于行情库，避免把断更日误认成休市日；读取本地文件，不占行情会话。
+def _load_trade_calendar(db_path=None):
+    """从本地 index_daily 读交易日历（不再依赖 akshare 包内 calendar.json）。
+
+    2026-12-02 改动：akshare 依赖被移除。index_daily 由每日 ETL 同步
+    （update_daily_data.py 第三步），覆盖 2005 年至今、5321 个交易日，
+    且由 REQUIRED_INDEX_CODES 四大指数交叉校验，比第三方日历更贴合本地数据口径。
+
+    仍保留 fail-closed：表缺失/为空/读失败一律禁止自动买入。
+    缓存 key 含 db_path，便于测试注入临时库。
+    """
+    path = Path(db_path or DATABASE_PATH).resolve()
+    if not path.exists():
+        raise DataFreshnessError(f'无法读取本地交易日历，禁止自动买入: 文件不存在 {path}')
     try:
-        spec = importlib.util.find_spec('akshare')
-        if spec is None or spec.origin is None:
-            raise DataFreshnessError('缺少本地 A 股交易日历，禁止自动买入')
-        calendar_path = Path(spec.origin).parent / 'file_fold' / 'calendar.json'
-        values = json.loads(calendar_path.read_text(encoding='utf-8'))
-        days = tuple(sorted({datetime.strptime(value, '%Y%m%d').strftime('%Y-%m-%d')
-                             for value in values}))
+        with contextlib.closing(sqlite3.connect(
+                f'file:{path.as_posix()}?mode=ro', uri=True, timeout=10.0)) as conn:
+            values = [r[0] for r in conn.execute(
+                'SELECT DISTINCT date FROM index_daily WHERE date IS NOT NULL ORDER BY date')]
+        days = tuple(sorted({str(v)[:10] for v in values}))
         if not days:
             raise DataFreshnessError('本地交易日历为空，禁止自动买入')
         return days
-    except (OSError, ValueError, TypeError) as e:
+    except sqlite3.Error as e:
         raise DataFreshnessError(f'无法读取本地交易日历，禁止自动买入: {e}') from e
 
 

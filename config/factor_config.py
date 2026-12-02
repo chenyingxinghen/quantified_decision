@@ -319,6 +319,7 @@ class TrainingConfig:
     # ── 路径 ───────────────────────────────────────────────────────────────
     CACHE_DIR            = 'database/system_data/factors_cache'  # 单一通用因子缓存（NAM 与树共用全集）
     CURRENT_CACHE_DIR = 'database/system_data/factors_cache'
+    FACTOR_CACHE_LOOKBACK_DAYS = 500
     SAVE_DIR             = 'models'                              # 模型保存目录
 
     # ── 训练股票池过滤（与 strategy_config 中的选股条件对齐）──────────────

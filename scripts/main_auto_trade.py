@@ -182,8 +182,9 @@ def get_latest_signals() -> List[Dict]:
             codes=all_codes,
             cache_dir=cache_dir,
             target_features=model_features,
+            end_date=data_date,
         )
-        logger.info(f"因子缓存更新完成，覆盖 {len(all_codes)} 只股票。")
+        logger.info(f"因子缓存增量更新步骤结束（请求 {len(all_codes)} 只股票，实际覆盖待校验）。")
     except Exception as e:
         logger.error(f"因子缓存更新失败，停止生成买入信号: {e}", exc_info=True)
         return []

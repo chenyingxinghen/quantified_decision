@@ -539,6 +539,7 @@ class AutomationPersistenceTests(unittest.TestCase):
         with patch.dict(sys.modules, {model_module.__name__: model_module, select_module.__name__: select_module}):
             results = self.app.get_latest_signals()
         self.assertEqual(results, [self.signal])
+        self.assertEqual(select_module._update_factor_cache_incremental.call_args.kwargs['end_date'], self.required)
         self.assertEqual(strategy.select_for_live.call_args.kwargs['data_date'], self.required)
         strategy.cleanup.assert_called_once()
         self.assertEqual(self.app.load_signals_from_file(), results)

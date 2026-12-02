@@ -801,8 +801,8 @@ class MLModelTrainer:
         # 默认使用配置中的 N_JOBS_FACTOR_CALC，-1 表示使用所有核心
         if n_jobs is None:
             n_jobs = getattr(TrainingConfig, 'N_JOBS_FACTOR_CALC', -1)
-        effective_jobs = min(n_jobs if n_jobs > 0 else multiprocessing.cpu_count(), 
-                             multiprocessing.cpu_count(), len(to_update))
+        effective_jobs = multiprocessing.cpu_count()
+                            
         print(f"  正在多进程并行更新 {len(to_update)} 只股票的缓存 (进程数={effective_jobs})...")
         
         worker_args = [

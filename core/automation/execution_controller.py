@@ -39,6 +39,7 @@ from typing import List, Dict, Optional, Any
 # 添加项目根目录
 from config.baostock_config import (
     PROJECT_ROOT, DATABASE_PATH, SYSTEM_DATA_DIR, COVERAGE_ACTIVE_WINDOW_DAYS,
+    REQUIRED_INDEX_CODES,
 )
 
 from core.automation.trader_interface import AutoTrader
@@ -136,12 +137,10 @@ def check_market_data_freshness(db_path=None, now=None):
                     f'行情更新不完整: {required} 已覆盖 {covered}/{active}，'
                     f'要求至少 {AUTO_MIN_DATA_COVERAGE:.0%}'
                 )
-            index_codes = ('sh.000300', 'sh.000001', 'sz.399001', 'sz.399006')
             index_dates = dict(conn.execute(
-                'SELECT code, MAX(date) FROM index_daily WHERE code IN (?,?,?,?) GROUP BY code',
-                index_codes,
+                'SELECT code, MAX(date) FROM index_daily GROUP BY code',
             ).fetchall())
-            missing = [f'{code}={index_dates.get(code, "无数据")}' for code in index_codes
+            missing = [f'{code}={index_dates.get(code, "无数据")}' for code in REQUIRED_INDEX_CODES
                        if index_dates.get(code) != required]
             if missing:
                 raise DataFreshnessError(f'指数数据未到 {required}: {", ".join(missing)}')

@@ -18,10 +18,12 @@
 import os
 import sys
 import argparse
+import contextlib
 import sqlite3
 import time
 import warnings
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import List, Dict, Optional, Tuple, Any
 import numpy as np
 import pandas as pd
@@ -51,7 +53,7 @@ warnings.filterwarnings('ignore')
 DEFAULT_MODEL_PATH = AUTO_MODEL_PATH
 DEFAULT_MIN_CONFIDENCE = 0
 DEFAULT_TOP_N = 20
-DEFAULT_LOOKBACK_DAYS = 500        # 获取最近 N 天行情用于因子计算
+DEFAULT_LOOKBACK_DAYS = TrainingConfig.FACTOR_CACHE_LOOKBACK_DAYS
 MIN_DATA_ROWS = 35                 # 最少需要的行情数据条数 (与 ml_factor_strategy.py 一致)
 DEFAULT_WORKERS = 15                # 默认并行线程数
 # 因子缓存统一为单一通用目录 factors_cache（见 config.factor_config.CACHE_DIR）。
@@ -318,10 +320,23 @@ def get_stock_info_map(db_path: str) -> Dict[str, Dict]:
 # ============================================================================
 # 增量缓存更新辅助函数
 # ============================================================================
-def _update_factor_cache_incremental(db_path: str, codes: List[str], cache_dir: str, workers: int = 12, lookback_days: int = 500, target_features: Optional[List[str]] = None):
-    """更清晰的增量缓存更新实现"""
+def _update_factor_cache_incremental(db_path: str, codes: List[str], cache_dir: str, workers: int = 12,
+                                     lookback_days: int = DEFAULT_LOOKBACK_DAYS,
+                                     target_features: Optional[List[str]] = None, *,
+                                     end_date: Optional[str] = None):
     from core.data.market_sentiment_calculator import MarketSentimentCalculator
-    
+    from core.factors.index_relative_factors import require_index_bars
+
+    today = datetime.now().strftime('%Y-%m-%d')
+    path = Path(db_path).resolve()
+    with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5.0)) as conn:
+        latest = conn.execute('SELECT MAX(date) FROM daily_data WHERE date <= ?',
+                              (min(end_date or today, today),)).fetchone()[0]
+        if not latest or (end_date is not None and latest != end_date):
+            raise RuntimeError(f'没有可用于更新因子的日线行情: {end_date or today}')
+        start_date = (datetime.fromisoformat(latest) - timedelta(days=lookback_days)).strftime('%Y-%m-%d')
+        require_index_bars(conn, start_date, latest)
+
     # 0. 先更新市场情绪因子（全局性指标，只需计算一次）
     print("   [市场情绪] 正在检查并更新全市场情绪指标...")
     sentiment_calc = MarketSentimentCalculator(db_path)
@@ -332,12 +347,9 @@ def _update_factor_cache_incremental(db_path: str, codes: List[str], cache_dir: 
     effective_cache_dir = os.path.abspath(cache_dir) if cache_dir else DEFAULT_CACHE_DIR
     trainer.factors_cache_dir = effective_cache_dir
     os.makedirs(effective_cache_dir, exist_ok=True)
-    
-    end_date = datetime.now().strftime('%Y-%m-%d')
-    start_date = (datetime.now() - timedelta(days=lookback_days)).strftime('%Y-%m-%d')
-    
+
     print(f"   [因子同步] 正在为 {len(codes)} 只股票从数据库加载行情 (缓存: {effective_cache_dir}) ...")
-    stocks_data = trainer.load_training_data(codes, start_date, end_date)
+    stocks_data = trainer.load_training_data(codes, start_date, latest)
     
     if not stocks_data:
         print("   ✗ 未获取到有效行情数据，同步跳过")

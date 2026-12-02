@@ -28,12 +28,15 @@ PIT 安全性：全部是滚动窗口内的历史收益，无未来信息；指�
 """
 from __future__ import annotations
 
+import math
 import os
 import sqlite3
 from typing import Dict, Optional, Sequence
 
 import numpy as np
 import pandas as pd
+
+from config.baostock_config import REQUIRED_INDEX_CODES
 
 # 5 列的固定顺序（写缓存时的列序，对拍时按名取值，与顺序无关）
 INDEX_REL_COLUMNS = [
@@ -67,14 +70,41 @@ def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
     return cur.fetchone() is not None
 
 
-def load_index_returns(db_path: str) -> Optional[Dict[str, pd.Series]]:
+def valid_index_bar(close, preclose, pct_chg) -> bool:
+    return (all(isinstance(v, (float, int)) and math.isfinite(v) for v in (close, preclose, pct_chg))
+            and close > 0 and preclose > 0)
+
+
+def missing_index_bars(conn: sqlite3.Connection, start: str, end: str,
+                       codes=REQUIRED_INDEX_CODES) -> dict[str, list[str]]:
+    trading_days = [day for day, in conn.execute(
+        'SELECT DISTINCT date FROM daily_data WHERE date BETWEEN ? AND ? ORDER BY date', (start, end),
+    )]
+    present = set()
+    if _table_exists(conn, 'index_daily'):
+        present = {(code, day) for code, day, close, preclose, pct_chg in conn.execute(
+            'SELECT code, date, close, preclose, pctChg FROM index_daily WHERE date BETWEEN ? AND ?',
+            (start, end),
+        ) if valid_index_bar(close, preclose, pct_chg)}
+    return {code: missing for code in codes
+            if (missing := [day for day in trading_days if (code, day) not in present])}
+
+
+def require_index_bars(conn: sqlite3.Connection, start: str, end: str) -> None:
+    gaps = missing_index_bars(conn, start, end)
+    if gaps:
+        detail = '，'.join(f'{code} 从 {days[0]} 起缺 {len(days)} 日' for code, days in gaps.items())
+        raise RuntimeError(f'指数日线不完整，截至 {end}：{detail}；未写入因子缓存')
+
+
+def load_index_returns(db_path: str, *, refresh: bool = False) -> Optional[Dict[str, pd.Series]]:
     """
     读取指数日收益（date 字符串索引）。表不存在时返回 None ——
     调用方据此让整组列**缺席**而不是造中性假列：缺席会被下游的
     列完整性护栏抓住并硬失败，假列则会无声地退化成常数。
     """
     key = os.path.abspath(db_path)
-    if key in _INDEX_CACHE:
+    if not refresh and key in _INDEX_CACHE:
         return _INDEX_CACHE[key] or None
 
     conn = sqlite3.connect(db_path, timeout=60.0)

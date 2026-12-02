@@ -1,6 +1,9 @@
+import contextlib
 import os
+import sqlite3
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -522,23 +525,49 @@ class ArtifactAndCacheTests(unittest.TestCase):
             f'（这些列会被静默填成常数 0.5）',
         )
 
+    @patch('scripts.select_stocks.datetime', wraps=datetime)
     @patch('core.data.market_sentiment_calculator.MarketSentimentCalculator')
     @patch('scripts.select_stocks.MLModelTrainer')
-    def test_incremental_cache_honors_requested_directory(self, trainer_cls, sentiment_cls):
-        trainer = MagicMock()
-        trainer.load_training_data.return_value = {}
-        trainer_cls.return_value = trainer
-        sentiment_cls.return_value = MagicMock()
+    def test_incremental_cache_checks_index_gaps_before_writing(self, trainer_cls, sentiment_cls, clock):
+        from scripts.update_daily_data import INDEX_DDL
+        from config.baostock_config import REQUIRED_INDEX_CODES
 
+        clock.now.return_value = datetime(2026, 12, 2, 8)
         with tempfile.TemporaryDirectory() as temp_dir:
+            db_path = os.path.join(temp_dir, 'daily.db')
             requested = os.path.join(temp_dir, 'custom-cache')
-            _update_factor_cache_incremental(
-                db_path='unused.db',
-                codes=['000001'],
-                cache_dir=requested,
-                workers=1,
-            )
+            with contextlib.closing(sqlite3.connect(db_path)) as conn:
+                conn.execute('CREATE TABLE daily_data(code TEXT, date TEXT)')
+                conn.executemany('INSERT INTO daily_data VALUES (?, ?)', [
+                    ('000001', '2026-11-30'), ('000001', '2026-12-01'), ('000001', '2026-12-02'),
+                ])
+                conn.execute(INDEX_DDL)
+                conn.executemany('INSERT INTO index_daily(code, date, close, preclose, pctChg) '
+                                 'VALUES (?, ?, 10, 10, 0)',
+                                 [(code, '2026-12-01') for code in REQUIRED_INDEX_CODES])
+                conn.commit()
+
+                with self.assertRaisesRegex(RuntimeError, '指数日线不完整.*2026-11-30'):
+                    _update_factor_cache_incremental(db_path, ['000001'], requested, end_date='2026-12-01')
+                trainer_cls.assert_not_called()
+                sentiment_cls.assert_not_called()
+                self.assertFalse(os.path.exists(requested))
+
+                conn.executemany('INSERT INTO index_daily(code, date, close, preclose, pctChg) '
+                                 'VALUES (?, ?, 10, 10, 0)',
+                                 [(code, '2026-11-30') for code in REQUIRED_INDEX_CODES])
+                conn.commit()
+
+            trainer = trainer_cls.return_value
+            stock_data = {'000001': pd.DataFrame({'date': ['2026-12-01']})}
+            trainer.load_training_data.return_value = stock_data
+            _update_factor_cache_incremental(db_path, ['000001'], requested, workers=1,
+                                             end_date='2026-12-01')
+            trainer.load_training_data.assert_called_once_with(['000001'], '2025-07-19', '2026-12-01')
             self.assertEqual(trainer.factors_cache_dir, os.path.abspath(requested))
+            trainer.batch_update_factor_cache.assert_called_once_with(
+                stocks_data=stock_data, n_jobs=1, target_features=None, verbose=False,
+            )
 
 
 class IndexRelativeFactorTests(unittest.TestCase):
@@ -619,6 +648,64 @@ class IndexRelativeFactorTests(unittest.TestCase):
         self.assertEqual(board_series('300750', idx).iloc[0], 0.03)
         self.assertEqual(board_series('830799', idx).iloc[0], 0.01)   # 北交所兜底
 
+    def test_repair_recomputes_only_index_columns_from_the_missing_date(self):
+        from config.baostock_config import REQUIRED_INDEX_CODES
+        from core.factors import index_relative_factors, market_sensitivity
+        from scripts import update_daily_data
+
+        rs, rm, rb = self._series(n=100)
+        days = rs.index.tolist()
+        target = days[-2]
+        msens_columns = [c for c in market_sensitivity.MSENS_COLUMNS
+                         if c.startswith(('msens_idxret_', 'msens_idxvol_'))]
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(index_relative_factors, '_INDEX_CACHE', {}), \
+                patch.object(market_sensitivity, '_INDEX_CACHE', {}), \
+                patch.object(market_sensitivity, '_GLOBAL_CACHE', {}):
+            path = Path(root) / 'daily.db'
+            file = Path(root) / '000001_factors.parquet'
+            rows = [(c, d, float(100 * v)) for c in REQUIRED_INDEX_CODES
+                    for d, v in (rm if c == 'sh.000300' else rb).items()]
+            with contextlib.closing(sqlite3.connect(path)) as conn:
+                conn.execute('CREATE TABLE daily_data(code TEXT, date TEXT, pctChg REAL)')
+                conn.executemany('INSERT INTO daily_data VALUES (?, ?, ?)',
+                                 [('000001', d, float(100 * v)) for d, v in rs.items()])
+                conn.execute(update_daily_data.INDEX_DDL)
+                sql = ('INSERT INTO index_daily(code, date, pctChg, close, preclose) '
+                       'VALUES (?, ?, ?, 10, 10)')
+                conn.executemany(sql, [r for r in rows if r[1] != target])
+                conn.commit()
+                relative = index_relative_factors.IndexRelativeFactors.calculate('000001', days, str(path))
+                sensitivity = market_sensitivity.MarketSensitivityFactors.calculate('000001', days, str(path))
+                cached = pd.concat([relative, sensitivity], axis=1)
+                cached['date'] = days
+                cached['unrelated'] = np.float32(5.0)
+                cached.to_parquet(file, index=False)
+                original = file.read_bytes()
+                with patch.object(update_daily_data, 'DATABASE_PATH', str(path)), \
+                        self.assertRaisesRegex(RuntimeError, f'指数日线不完整.*{target}'):
+                    update_daily_data.repair_index_factor_cache(target, days[-1], root)
+                self.assertEqual(file.read_bytes(), original)
+
+                conn.executemany(sql, [r for r in rows if r[1] == target])
+                conn.commit()
+
+            with patch.object(update_daily_data, 'DATABASE_PATH', str(path)):
+                changed = update_daily_data.repair_index_factor_cache(target, days[-1], root)
+                self.assertEqual(changed, 1)
+                self.assertEqual(update_daily_data.repair_index_factor_cache(target, days[-1], root), 0)
+
+            market_sensitivity._INDEX_CACHE.clear()
+            expected = cached.copy()
+            updated_relative = index_relative_factors.IndexRelativeFactors.calculate('000001', days, str(path))
+            updated_sensitivity = market_sensitivity.MarketSensitivityFactors.calculate('000001', days, str(path))
+            columns = index_relative_factors.INDEX_REL_COLUMNS + msens_columns
+            expected.loc[len(days) - 2:, columns] = pd.concat(
+                [updated_relative, updated_sensitivity[msens_columns]], axis=1,
+            ).iloc[-2:].to_numpy()
+            self.assertFalse(expected[columns].equals(cached[columns]))
+            pd.testing.assert_frame_equal(pd.read_parquet(file), expected, check_exact=True)
+
     def test_production_output_matches_training_cache(self):
         """端到端对拍：真库 + T115 训练缓存。缓存不在（新机器）时跳过。"""
         import pyarrow.parquet as pq
@@ -661,26 +748,55 @@ class FactorCacheColumnGuardTests(unittest.TestCase):
     对不上，模型会拿一根常数列继续打分——正是接 T115 时最容易踩的那个坑。
     """
 
-    def _strategy(self, cache_dir, feature_names):
-        strategy = MLFactorBacktestStrategy.__new__(MLFactorBacktestStrategy)
-        strategy.model = MagicMock(feature_names=list(feature_names))
-        strategy.cache_dir = cache_dir
-        strategy.use_cache = True
-        strategy.preload_start = None
-        strategy.preload_end = None
-        strategy._active_stock_codes = set()
-        strategy._factor_dates_cache = {}
-        strategy._factor_matrix_cache = {}
+    def _strategy(self, cache_dir, feature_names, **kwargs):
+        strategy = MLFactorBacktestStrategy(model_path='unused.pkl', cache_dir=cache_dir, **kwargs)
+        strategy.model = MagicMock(feature_names=list(feature_names), pca_raw_feature_names=None)
         return strategy
 
-    def _write_cache(self, cache_dir, columns):
+    def _write_cache(self, cache_dir, columns, *, end_date='2026-08-11', value=0.3):
         os.makedirs(cache_dir, exist_ok=True)
         for code in ('000001', '600000'):
-            frame = pd.DataFrame({'date': ['2026-08-10', '2026-08-11']})
+            frame = pd.DataFrame({'date': ['2026-08-10', end_date]})
             for col in columns:
-                frame[col] = np.float32(0.3)
+                frame[col] = np.float32(value)
             frame.to_parquet(os.path.join(cache_dir, f'{code}_factors.parquet'),
                              index=False)
+
+    def test_new_strategy_reads_updated_cache_in_same_process(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_cache(root, ['rsi_21'])
+            first = self._strategy(root, ['rsi_21'])
+            first._preload_factor_cache()
+
+            self._write_cache(root, ['rsi_21'], end_date='2026-08-12', value=0.6)
+            second = self._strategy(root, ['rsi_21'])
+            second._preload_factor_cache()
+
+            self.assertEqual(first._factor_dates_cache['000001'][-1], '2026-08-11')
+            self.assertEqual(second._factor_dates_cache['000001'][-1], '2026-08-12')
+            self.assertAlmostEqual(second._factor_matrix_cache['000001'][-1, 0], 0.6)
+
+    def test_only_matching_batch_strategies_share_a_panel(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._write_cache(root, ['rsi_21'])
+            shared = {}
+            first = self._strategy(root, ['rsi_21'], shared_factor_cache=shared)
+            first._preload_factor_cache()
+            second = self._strategy(root, ['rsi_21'], shared_factor_cache=shared)
+            second._preload_factor_cache()
+            self.assertIs(first._factor_dates_cache, second._factor_dates_cache)
+            self.assertIs(first._factor_matrix_cache, second._factor_matrix_cache)
+
+            limited = self._strategy(root, ['rsi_21'], shared_factor_cache=shared)
+            limited._active_stock_codes = {'000001'}
+            limited._preload_factor_cache()
+            self.assertEqual(set(limited._factor_matrix_cache), {'000001'})
+
+            self._write_cache(root, ['rsi_21'], end_date='2026-08-12', value=0.6)
+            standalone = self._strategy(root, ['rsi_21'])
+            standalone._preload_factor_cache()
+            self.assertEqual(standalone._factor_dates_cache['000001'][-1], '2026-08-12')
+            self.assertEqual(first._factor_dates_cache['000001'][-1], '2026-08-11')
 
     def test_column_missing_from_whole_cache_raises(self):
         with tempfile.TemporaryDirectory() as root:

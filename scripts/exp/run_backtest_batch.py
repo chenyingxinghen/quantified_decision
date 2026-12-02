@@ -4,9 +4,7 @@ R4 内存驻留批量回测驱动。
 
 单一进程内：
   1. 加载一次日线面板 (data_handler.load_data)
-  2. 第一个模型把因子面板 (13.85GB parquet) 加载进
-     MLFactorBacktestStrategy._GLOBAL_FACTOR_CACHE，后续同指纹模型直接复用
-     （同一份 numpy 矩阵，引用共享，不重复加载）
+  2. 第一个模型加载因子面板 (13.85GB parquet)，同一批次的后续模型复用同一份 numpy 矩阵
   3. 循环对各模型 engine.run()，每次重置 portfolio，写出与 run_backtest.py
      同结构的产物 (backtest_trades.csv / backtest_metrics.json /
      backtest_equity_curve.csv)
@@ -90,13 +88,14 @@ def _build_result_dir(archive_tag, model_category, args, start, end):
     return os.path.join('backtest_result', archive_tag, model_category, backtest_tag)
 
 
-def run_one(model_path, engine, data_handler, stock_codes, args, start, end):
-    """加载模型(复用全局因子缓存) + 回测 + 写出 + 随机零假设。返回 metrics 摘要。"""
+def run_one(model_path, engine, data_handler, stock_codes, args, start, end, shared_factor_cache):
+    """加载模型(复用批次内因子缓存) + 回测 + 写出 + 随机零假设。返回 metrics 摘要。"""
     strategy = MLFactorBacktestStrategy(
         model_path=model_path,
         min_confidence=args.min_confidence,
         use_cache=True,
         cache_dir=args.cache_dir,
+        shared_factor_cache=shared_factor_cache,
         risk_min_price=args.risk_min_price,
         risk_exclude_st=args.exclude_st,
         max_positions=args.max_positions,
@@ -210,10 +209,11 @@ def main():
 
     t0 = datetime.datetime.now()
     summary = []
+    shared_factor_cache = {}
     for i, mpath in enumerate(args.models, 1):
         print(f"\n=== 模型 {i}/{len(args.models)}: {mpath} ===")
         summary.append(run_one(mpath, engine, data_handler, stock_codes,
-                               args, args.start, args.end))
+                               args, args.start, args.end, shared_factor_cache))
     dt = (datetime.datetime.now() - t0).total_seconds()
     print(f"\n=== 批量回测完成 {len(args.models)} 个模型，耗时 {dt:.1f}s ===")
 

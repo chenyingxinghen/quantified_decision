@@ -10,11 +10,8 @@
   3. 指数日线 + 货币供应 → index_daily / macro_money_supply
   4. 因子缓存增量更新  → TrainingConfig.CURRENT_CACHE_DIR
 
-第 3 步必须排在第 4 步之前：``index_daily`` 是 5 列 ``idx_*`` 指数相对因子
-（idx_beta_60 / idx_corr_20 / idx_idio_vol_20 / idx_rs_20 / idx_rs_60）的原料。
-指数没更新到最新交易日的话，因子计算器会让这些列**缺席**（见
-comprehensive_factor_calculator 的 index_daily 分支），推理侧的列完整性护栏
-随后就会硬失败。
+第 3 步必须排在第 4 步之前：指数日线是 idx_* 和部分 msens_* 因子的原料。
+必需指数缺少最新行情日时，不更新因子缓存。
 
 指数/货币供应的落库逻辑原本在独立的 scripts/ingest_index_and_macro.py，
 2026-08-22 并入本脚本 —— 它本就是"每日数据更新"的一部分，单独放一个脚本
@@ -38,7 +35,9 @@ import argparse
 import socket
 import contextlib
 import sqlite3
-from datetime import datetime
+import tempfile
+from datetime import date, datetime, timedelta
+from pathlib import Path
 from tqdm import tqdm
 
 # 添加项目根目录到路径
@@ -48,16 +47,15 @@ sys.path.insert(0, PROJECT_ROOT)
 from core.data.baostock_main import BaostockDataManager
 import config
 from config import DATABASE_PATH
-from config.baostock_config import BAOSTOCK_SOCKET_TIMEOUT
+from config.baostock_config import BAOSTOCK_SOCKET_TIMEOUT, REQUIRED_INDEX_CODES
 
 
 # ==============================================================================
 # 指数日线 + 货币供应落库
 # ==============================================================================
 
-# 六个核心指数：上证综指 / 深证成指 / 沪深300 / 中证500 / 上证50 / 创业板指
-INDEX_CODES = ['sh.000001', 'sz.399001', 'sh.000300', 'sh.000905',
-               'sh.000016', 'sz.399006']
+# 先补生产因子依赖的指数，再补中证500和上证50。
+INDEX_CODES = (*REQUIRED_INDEX_CODES, 'sh.000905', 'sh.000016')
 
 INDEX_DDL = '''
 CREATE TABLE IF NOT EXISTS index_daily (
@@ -86,50 +84,68 @@ def _f(x):
         return None
 
 
-def ingest_index(start: str, end: str) -> bool:
-    """指数日线落库。用途是**逐股截面列**（beta/相对强弱/特异波动），
-    不是给门控喂 regime —— 门控轴已终审关闭（T108/T111）。"""
+def ingest_index(start: str, end: str, *, incremental: bool = True) -> bool:
     from core.data.baostock_fetcher_methods import _bs_query
+    from core.factors.index_relative_factors import missing_index_bars, valid_index_bar
 
-    conn = sqlite3.connect(DATABASE_PATH, timeout=60.0)
-    conn.execute(INDEX_DDL)
-    conn.execute('CREATE INDEX IF NOT EXISTS idx_index_daily_date ON index_daily (date)')
-    conn.commit()
-
+    if start > end:
+        raise ValueError(f'指数起始日 {start} 晚于目标日 {end}')
     fields = 'date,code,open,high,low,close,preclose,volume,amount,pctChg'
+    numeric_fields = fields.split(',')[2:]
     ok = True
-    try:
+    with contextlib.closing(sqlite3.connect(DATABASE_PATH, timeout=60.0)) as conn:
+        conn.execute(INDEX_DDL)
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_index_daily_date ON index_daily (date)')
+        conn.commit()
+        recent_start = max(start, (date.fromisoformat(end) - timedelta(
+            days=config.TrainingConfig.FACTOR_CACHE_LOOKBACK_DAYS)).isoformat())
+        gaps = missing_index_bars(conn, recent_start, end, INDEX_CODES) if incremental else {}
+        seeded = {code for code, in conn.execute('SELECT DISTINCT code FROM index_daily WHERE date <= ?', (end,))}
         for code in INDEX_CODES:
+            missing_days = gaps.get(code, [])
+            query_start = start
+            if incremental and code in seeded:
+                if not missing_days:
+                    continue
+                query_start = missing_days[0]
+
             rs = _bs_query('query_history_k_data_plus', code=code, fields=fields,
-                           start_date=start, end_date=end, frequency='d')
+                           start_date=query_start, end_date=end, frequency='d')
             if rs is None or not rs.data:
-                print(f'[ABORT] 指数 {code} 无返回 —— 接口/登录异常，中止指数落库')
+                print(f'[警告] 指数 {code} 无返回: {query_start} → {end}')
                 ok = False
-                break
-            cols = list(rs.fields)
-            need = ['date', 'code', 'close', 'preclose', 'pctChg']
-            missing = [c for c in need if c not in cols]
+                continue
+            missing = {'date', 'code', 'close', 'preclose', 'pctChg'} - set(rs.fields)
             if missing:
-                print(f'[ABORT] 指数 {code} 返回缺列 {missing}，实际列 {cols}')
+                print(f'[警告] 指数 {code} 返回缺列 {sorted(missing)}，实际列 {rs.fields}')
                 ok = False
-                break
-            idx = {c: cols.index(c) for c in cols}
+                continue
+
+            needed = set(missing_days)
+            if code not in seeded or not incremental:
+                needed.add(end)
             rows = []
-            for r in rs.data:
-                rows.append((r[idx['code']], r[idx['date']],
-                             _f(r[idx.get('open', 0)]), _f(r[idx.get('high', 0)]),
-                             _f(r[idx.get('low', 0)]), _f(r[idx['close']]),
-                             _f(r[idx['preclose']]), _f(r[idx.get('volume', 0)]),
-                             _f(r[idx.get('amount', 0)]), _f(r[idx['pctChg']])))
+            for values in rs.data:
+                row = dict(zip(rs.fields, values))
+                day = row.get('date')
+                if row.get('code') != code or not isinstance(day, str) or not query_start <= day <= end:
+                    continue
+                if incremental and code in seeded and day not in needed:
+                    continue
+                numbers = {c: _f(row.get(c)) for c in numeric_fields}
+                if valid_index_bar(numbers['close'], numbers['preclose'], numbers['pctChg']):
+                    rows.append((code, day, *numbers.values()))
             conn.executemany(
                 'INSERT OR REPLACE INTO index_daily VALUES (?,?,?,?,?,?,?,?,?,?)', rows)
             conn.commit()
-            span = (rows[0][1], rows[-1][1]) if rows else ('-', '-')
-            print(f'  {code}: {len(rows)} 行  {span[0]} → {span[1]}')
+            dates = {row[1] for row in rows}
+            print(f'  {code}: {len(rows)} 行  {min(dates, default="-")} → {max(dates, default="-")}')
+            unresolved = needed - dates
+            if unresolved:
+                print(f'[警告] 指数 {code} 仍缺 {len(unresolved)} 个交易日（首日 {min(unresolved)}）')
+                ok = False
         n = conn.execute('SELECT COUNT(*), COUNT(DISTINCT code) FROM index_daily').fetchone()
         print(f'index_daily 合计: {n[0]} 行 / {n[1]} 个指数')
-    finally:
-        conn.close()
     return ok
 
 
@@ -199,22 +215,21 @@ def probe_constituents():
             print(f'  {api}({d}): {n} 行')
 
 
-def update_index_and_macro(start: str, end: str,
-                           do_index: bool = True, do_money: bool = True) -> bool:
-    """指数 + 货币供应落库。自带 baostock 登录/注销，可独立调用。"""
+def update_index_and_macro(start: str, end: str, *, index_end: str,
+                           do_index: bool = True, do_money: bool = True,
+                           incremental: bool = True) -> bool:
     from core.data.baostock_fetcher import BaostockFetcher
-    if not BaostockFetcher._bs_login():
-        print('[ABORT] baostock 登录失败')
-        return False
-    ok = True
-    try:
-        if do_index:
-            ok &= ingest_index(start, end)
-        if do_money:
-            ok &= ingest_money(start[:7], end[:7])
-    finally:
-        _bs_logout()
-    return ok
+
+    with _socket_timeout(BAOSTOCK_SOCKET_TIMEOUT):
+        if not BaostockFetcher._bs_login():
+            print('[ABORT] baostock 登录失败')
+            return False
+        try:
+            index_ok = not do_index or ingest_index(start, index_end, incremental=incremental)
+            money_ok = not do_money or ingest_money(start[:7], end[:7])
+            return index_ok and money_ok
+        finally:
+            _bs_logout()
 
 
 def _bs_logout():
@@ -299,6 +314,95 @@ def _socket_timeout(seconds):
         socket.setdefaulttimeout(old)
 
 
+def _latest_stock_date(end: str) -> str:
+    path = Path(DATABASE_PATH).resolve()
+    with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5.0)) as conn:
+        latest = conn.execute('SELECT MAX(date) FROM daily_data WHERE date <= ?', (end,)).fetchone()[0]
+    if latest is None:
+        raise RuntimeError(f'截至 {end} 没有个股日线，无法确定指数更新目标日')
+    return latest
+
+
+def repair_index_factor_cache(start: str, end: str, cache_dir: str) -> int:
+    import numpy as np
+    import pandas as pd
+    from core.factors.index_relative_factors import (
+        INDEX_REL_COLUMNS, INDEX_REL_FILLS, MARKET_INDEX, board_series, compute_features,
+        load_index_returns, require_index_bars,
+    )
+    from core.factors.market_sensitivity import (
+        MSENS_COLUMNS, MSENS_FILLS, compute_production_features, index_volatility,
+    )
+    from core.factors.rolling_stats import align_to_dates
+
+    if start > end:
+        raise ValueError(f'修复起始日 {start} 晚于最近行情日 {end}')
+    files = sorted(Path(cache_dir).glob('*_factors.parquet'))
+    if not files:
+        raise FileNotFoundError(f'因子缓存为空: {cache_dir}')
+    path = Path(DATABASE_PATH).resolve()
+    msens_columns = [c for c in MSENS_COLUMNS if c.startswith(('msens_idxret_', 'msens_idxvol_'))]
+    columns = INDEX_REL_COLUMNS + msens_columns
+    updated = 0
+    with contextlib.closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5.0)) as conn:
+        lookback_start = (date.fromisoformat(start) - timedelta(
+            days=config.TrainingConfig.FACTOR_CACHE_LOOKBACK_DAYS)).isoformat()
+        require_index_bars(conn, lookback_start, end)
+        indices = load_index_returns(str(path), refresh=True)
+        market_vol = index_volatility(indices)
+        for file in tqdm(files, desc='修复指数相关因子'):
+            cached = pd.read_parquet(file)
+            days = cached['date'].astype(str).str[:10]
+            affected = days.between(start, end).to_numpy()
+            if not affected.any():
+                continue
+            code = file.name.removesuffix('_factors.parquet')
+            missing = set(columns) - set(cached.columns)
+            if missing:
+                raise RuntimeError(f'{code} 缓存缺少待修复的因子列: {sorted(missing)}')
+            stock = pd.read_sql_query(
+                'SELECT date, pctChg FROM daily_data WHERE code=? AND date<=? ORDER BY date',
+                conn, params=(code, end), index_col='date',
+            )
+            if not days[affected].isin(stock.index).all():
+                raise RuntimeError(f'{code} 待修复的因子行缺少对应个股行情')
+            returns = pd.to_numeric(stock['pctChg'], errors='coerce') / 100.0
+            relative = compute_features(returns, indices[MARKET_INDEX], board_series(code, indices))
+            sensitivity = compute_production_features(returns, code, indices, market_vol, None)
+            corrected = np.column_stack((
+                align_to_dates(relative, days, INDEX_REL_COLUMNS, INDEX_REL_FILLS).to_numpy()[affected],
+                align_to_dates(sensitivity, days, msens_columns, MSENS_FILLS).to_numpy()[affected],
+            ))
+            if np.array_equal(cached.loc[affected, columns].to_numpy(), corrected):
+                continue
+            cached.loc[affected, columns] = corrected
+            with tempfile.NamedTemporaryFile(dir=file.parent, suffix='.tmp', delete=False) as handle:
+                tmp = Path(handle.name)
+            try:
+                cached.to_parquet(tmp, index=False)
+                os.replace(tmp, file)
+            finally:
+                tmp.unlink(missing_ok=True)
+            updated += 1
+    print(f'指数相关因子修复完成: {start} → {end}，已修改 {updated} 个缓存文件')
+    return updated
+
+
+def _run_index_and_macro_step(do_index, do_money, start, *, index_end, incremental):
+    from core.data.baostock_fetcher_methods import QuotaExceededError
+
+    try:
+        ok = update_index_and_macro(start, datetime.now().strftime('%Y-%m-%d'),
+                                    index_end=index_end, do_index=do_index, do_money=do_money,
+                                    incremental=incremental)
+    except (QuotaExceededError, OSError) as e:
+        print(f'[警告] 指数/货币供应更新失败，不撤销已同步的个股行情: {e}')
+        return False
+    if not ok:
+        print('[警告] 指数/货币供应落库未完全成功')
+    return ok
+
+
 def update_all_stocks(incremental=True, workers=None, start_date=None, end_date="2030-01-01",
                       do_index=True, do_money=True, index_start='2005-01-01'):
     """更新所有股票数据 + 指数/货币供应 + 因子缓存。
@@ -335,36 +439,32 @@ def _update_all_stocks_impl(incremental=True, workers=None, start_date=None, end
     finally:
         manager.close()
 
-    # 第三步：指数日线 + 货币供应。
-    # 必须在因子缓存之前 —— index_daily 是 5 列 idx_* 的原料，指数没更新到最新
-    # 交易日的话这些列会缺席，推理侧的列完整性护栏随后硬失败。
+    today = datetime.now().strftime('%Y-%m-%d')
+    source_end = _latest_stock_date(min(end_date, today))
     if do_index or do_money:
         print("\n--- 第三步: 同步指数日线 / 货币供应 ---")
-        _end = datetime.now().strftime('%Y-%m-%d')
-        if not update_index_and_macro(index_start, _end, do_index=do_index, do_money=do_money):
-            print("[警告] 指数/货币供应落库未完全成功 —— idx_* 因子可能缺最新交易日")
+        _run_index_and_macro_step(do_index, do_money, index_start,
+                                  index_end=source_end, incremental=incremental)
     else:
         print("\n--- 第三步: 跳过指数/货币供应 (--skip-index / --skip-money) ---")
 
-    # 第四步：更新因子缓存
     print("\n--- 第四步: 更新选股因子缓存 ---")
     try:
         from scripts.select_stocks import _update_factor_cache_incremental, get_all_stock_codes
-        from config.factor_config import TrainingConfig
-        # 当前版本化基座（含 idx_* / fc_*），不是无清单的历史共享缓存。
-        cache_dir = os.path.join(PROJECT_ROOT, TrainingConfig.CURRENT_CACHE_DIR)
-        all_codes = get_all_stock_codes(DATABASE_PATH)
+
+        cache_dir = os.path.join(PROJECT_ROOT, config.TrainingConfig.CURRENT_CACHE_DIR)
         _update_factor_cache_incremental(
             db_path=DATABASE_PATH,
-            codes=all_codes,
+            codes=get_all_stock_codes(DATABASE_PATH),
             cache_dir=cache_dir,
             workers=workers,
+            end_date=source_end,
         )
-        print("✓ 因子缓存更新完成")
     except Exception as e:
         import traceback
-        print(f"[警告] 因子缓存更新失败，不影响行情数据: {e}")
+        print(f"[警告] 因子缓存更新未完成，已同步的行情不受影响: {e}")
         traceback.print_exc()
+
 
 def main():
     parser = argparse.ArgumentParser(description='股票数据增量更新脚本')
@@ -382,11 +482,14 @@ def main():
     parser.add_argument('--skip-money', action='store_true',
                         help='跳过货币供应月度落库')
     parser.add_argument('--index-start', type=str, default='2005-01-01',
-                        help='指数/货币供应起始日期，默认 2005-01-01 全量幂等重刷')
-    parser.add_argument('--only-index-macro', action='store_true',
-                        help='只跑指数+货币供应，不动个股行情与因子缓存')
-    parser.add_argument('--probe-constituents', action='store_true',
-                        help='只探针成分股 API 的历史深度（不建表不落库），跑完即退出')
+                        help='指数/货币供应起始界限；指数默认只补缺口，--full 可重刷区间')
+    special = parser.add_mutually_exclusive_group()
+    special.add_argument('--only-index-macro', action='store_true',
+                         help='只跑指数+货币供应，不动个股行情与因子缓存')
+    special.add_argument('--repair-index-factors-from', type=date.fromisoformat, metavar='YYYY-MM-DD',
+                         help='用已补齐的指数日线修复此日起已写入的指数相关因子，不联网')
+    special.add_argument('--probe-constituents', action='store_true',
+                         help='只探针成分股 API 的历史深度（不建表不落库），跑完即退出')
 
     args = parser.parse_args()
     incremental = not args.full
@@ -402,11 +505,18 @@ def main():
             _bs_logout()
         return 0
 
-    if args.only_index_macro:
-        _end = datetime.now().strftime('%Y-%m-%d')
-        ok = update_index_and_macro(args.index_start, _end,
-                                    do_index=not args.skip_index,
-                                    do_money=not args.skip_money)
+    if args.repair_index_factors_from or args.only_index_macro:
+        today = datetime.now().strftime('%Y-%m-%d')
+        if args.repair_index_factors_from:
+            target = _latest_stock_date(min(args.end, today))
+            cache_dir = os.path.join(PROJECT_ROOT, config.TrainingConfig.CURRENT_CACHE_DIR)
+            repair_index_factor_cache(args.repair_index_factors_from.isoformat(), target, cache_dir)
+            return 0
+        if args.skip_index and args.skip_money:
+            parser.error('--only-index-macro 不能同时跳过指数和货币供应')
+        target = today if args.skip_index else _latest_stock_date(min(args.end, today))
+        ok = _run_index_and_macro_step(not args.skip_index, not args.skip_money, args.index_start,
+                                       index_end=target, incremental=incremental)
         return 0 if ok else 1
 
     if args.mode == 'single' and args.symbol:

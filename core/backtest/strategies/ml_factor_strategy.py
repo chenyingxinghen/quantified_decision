@@ -23,11 +23,6 @@ class MLFactorBacktestStrategy(BaseStrategy):
     
     回测时完全依赖训练阶段生成的因子缓存。
     """
-    
-    # R4 内存驻留：进程级因子面板缓存（按 cache_dir + 特征指纹 + 裁剪窗口）。
-    # 同一份 numpy 矩阵跨模型复用，避免每个回测进程重复加载 13.85GB parquet。
-    # 单模型 run_backtest 运行时此字典为空，照常加载，行为完全不变。
-    _GLOBAL_FACTOR_CACHE = {}
 
     def __init__(self,
                  model_path: str,
@@ -49,7 +44,9 @@ class MLFactorBacktestStrategy(BaseStrategy):
                  ensemble_vote: bool = False,
                  ensemble_vote_k: int = 50,
                  vote_fill: bool = True,
-                 name: str = "ML因子策略"):
+                 name: str = "ML因子策略",
+                 *,
+                 shared_factor_cache: Optional[Dict] = None):
         """初始化策略
 
         风控层参数（T040）：
@@ -135,6 +132,7 @@ class MLFactorBacktestStrategy(BaseStrategy):
         # searchsorted(..., 'right') - 1 在窗口内取到的行与全量时逐位相同。
         self.preload_start = preload_start
         self.preload_end = preload_end
+        self._shared_factor_cache = shared_factor_cache
         
         self.model = None
         self._factors_cache = {}  # 内存缓存，用于存放 parquet 加载全量因子数据
@@ -728,25 +726,24 @@ class MLFactorBacktestStrategy(BaseStrategy):
         if not feature_names:
             return
 
-        # ── R4 内存驻留：同 cache_dir + 特征指纹 + 裁剪窗口的面板只加载一次 ──
-        _rk = (
-            self.cache_dir,
-            tuple(feature_names),
-            str(self.preload_start)[:10] if self.preload_start else None,
-            str(self.preload_end)[:10] if self.preload_end else None,
-        )
-        _gc = MLFactorBacktestStrategy._GLOBAL_FACTOR_CACHE.get(_rk)
-        if _gc is not None:
-            self._factor_dates_cache, self._factor_matrix_cache = _gc
-            print(f"  [R4] 复用进程内已加载因子面板: {len(self._factor_dates_cache)} 只 "
-                  f"({self.cache_dir})")
-            return
-        # ──────────────────────────────────────────────────────────────
+        active_codes = getattr(self, '_active_stock_codes', set())
+        lo_key = str(self.preload_start)[:10] if self.preload_start else None
+        hi_key = str(self.preload_end)[:10] if self.preload_end else None
+        shared_cache = self._shared_factor_cache
+        # 只有显式共享的回测批次才复用面板；实盘 parquet 会在进程运行期间更新。
+        if shared_cache is not None:
+            key = (self.cache_dir, tuple(feature_names), lo_key, hi_key, frozenset(active_codes))
+            panel = shared_cache.get(key)
+            if panel is not None:
+                self._factor_dates_cache, self._factor_matrix_cache = panel
+                print(f"  [R4] 复用批次内因子面板: {len(self._factor_dates_cache)} 只 ({self.cache_dir})")
+                return
 
+        self._factor_dates_cache = {}
+        self._factor_matrix_cache = {}
         if not os.path.isdir(self.cache_dir):
             return
 
-        active_codes = getattr(self, '_active_stock_codes', set())
         if active_codes:
             files = [
                 f'{code}_factors.parquet'
@@ -760,8 +757,6 @@ class MLFactorBacktestStrategy(BaseStrategy):
 
         scope = "当前回测股票池" if active_codes else "全部缓存"
         feat_pos = {c: i for i, c in enumerate(feature_names)}
-        lo_key = str(self.preload_start)[:10] if self.preload_start else None
-        hi_key = str(self.preload_end)[:10] if self.preload_end else None
         window = f", 日期裁剪 {lo_key or '-inf'}~{hi_key or '+inf'}" if (lo_key or hi_key) else ""
 
         # 抽样预检：整列缺失是 schema 级事实，抽 32 个文件就能判定，不必等
@@ -844,14 +839,12 @@ class MLFactorBacktestStrategy(BaseStrategy):
                 loaded += 1
         print(f"  因子缓存预加载完成: {loaded}/{len(files)}")
 
-        # R4 内存驻留：落盘到进程级缓存，供后续同指纹模型复用
-        MLFactorBacktestStrategy._GLOBAL_FACTOR_CACHE[_rk] = (
-            self._factor_dates_cache, self._factor_matrix_cache)
-
         # 精确复核：上面是抽样，这里用**全部**已加载文件的列并集再判一次。
         if loaded > 0:
             self._assert_columns_present(None, feature_names, exact=True,
                                          covered=covered_cols, n_files=loaded)
+            if shared_cache is not None:
+                shared_cache[key] = (self._factor_dates_cache, self._factor_matrix_cache)
 
     def _assert_columns_present(self, files, feature_names, exact,
                                 covered=None, n_files=0):

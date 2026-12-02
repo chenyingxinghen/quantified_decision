@@ -9,16 +9,18 @@
     QuotaExceededError 无人接住 → 进程 exit 1 → 调度器的覆盖校验和成交价
     回填全被跳过（而当天日线其实早就写好了）。
 
-这里只加载待测函数（AST 抽取），避免 import 期就建立数据库连接 / 登录 baostock。
+这里只用模拟的行情 API 和临时数据库。
 """
 import ast
 import concurrent.futures
 import contextlib
-from datetime import datetime
-import os
+import io
+import sqlite3
 import sys
+import tempfile
 import types
 import unittest
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 from unittest.mock import Mock, patch
@@ -26,7 +28,6 @@ from unittest.mock import Mock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 MAIN_PATH = PROJECT_ROOT / 'core' / 'data' / 'baostock_main.py'
-UPDATER_PATH = PROJECT_ROOT / 'scripts' / 'update_daily_data.py'
 
 
 def load_functions(path, names, **namespace):
@@ -136,38 +137,127 @@ class DrainFuturesQuotaTests(unittest.TestCase):
 
 
 class IndexMacroStepTests(unittest.TestCase):
-    """指数/货币供应这一步永不带崩整个每夜更新。"""
+    def setUp(self):
+        from core.data.baostock_fetcher_methods import QuotaExceededError
+        from scripts import update_daily_data
 
-    def _load(self, **ns):
-        ns.setdefault('datetime', datetime)
-        ns.setdefault('print', print)
-        return load_functions(UPDATER_PATH, ['_run_index_and_macro_step'], **ns)
+        self.updater = update_daily_data
+        self.quota_error = QuotaExceededError
 
-    def test_swallows_exception_and_keeps_going(self):
-        def boom(*a, **kw):
-            raise RuntimeError('Daily Baostock API quota exceeded (45000/45000)')
+    def _run(self, do_index=True, do_money=True):
+        return self.updater._run_index_and_macro_step(
+            do_index, do_money, '2005-01-01', index_end='2026-12-01', incremental=True,
+        )
 
-        mod = self._load(update_index_and_macro=boom)
-        with contextlib.redirect_stdout(__import__('io').StringIO()) as buf:
-            mod._run_index_and_macro_step(True, True, '2005-01-01')
-        self.assertIn('不中断个股同步', buf.getvalue())
+    def test_reports_quota_failure_without_raising(self):
+        with patch.object(self.updater, 'update_index_and_macro',
+                          side_effect=self.quota_error('Daily Baostock API quota exceeded')), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertFalse(self._run())
+        self.assertIn('不撤销已同步的个股行情', output.getvalue())
 
     def test_reports_partial_failure_without_raising(self):
-        mod = self._load(update_index_and_macro=lambda *a, **kw: False)
-        with contextlib.redirect_stdout(__import__('io').StringIO()) as buf:
-            mod._run_index_and_macro_step(True, True, '2005-01-01')
-        self.assertIn('未完全成功', buf.getvalue())
+        with patch.object(self.updater, 'update_index_and_macro', return_value=False), \
+                contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertFalse(self._run())
+        self.assertIn('未完全成功', output.getvalue())
 
-    def test_passes_flags_through(self):
-        calls = []
+    def test_passes_flags_and_stock_date_through(self):
+        with patch.object(self.updater, 'update_index_and_macro', return_value=True) as update:
+            self.assertTrue(self._run(False, True))
+        self.assertEqual(update.call_args.kwargs, {
+            'index_end': '2026-12-01', 'do_index': False, 'do_money': True, 'incremental': True,
+        })
 
-        def record(start, end, do_index=True, do_money=True):
-            calls.append((start, do_index, do_money))
-            return True
 
-        mod = self._load(update_index_and_macro=record)
-        mod._run_index_and_macro_step(False, True, '2005-01-01')
-        self.assertEqual([(c[1], c[2]) for c in calls], [(False, True)])
+class IndexIngestTests(unittest.TestCase):
+    def setUp(self):
+        from scripts import update_daily_data
+
+        self.updater = update_daily_data
+        self.target = '2026-12-01'
+        self.previous = '2026-11-30'
+        self.codes = update_daily_data.INDEX_CODES
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = str(Path(temp.name) / 'daily.db')
+        db_patch = patch.object(update_daily_data, 'DATABASE_PATH', self.db)
+        db_patch.start()
+        self.addCleanup(db_patch.stop)
+        self.connection = sqlite3.connect(self.db)
+        self.addCleanup(self.connection.close)
+        self.connection.execute('CREATE TABLE daily_data(code TEXT, date TEXT)')
+        self.connection.executemany('INSERT INTO daily_data VALUES (?, ?)', [
+            ('000001', day) for day in ('2026-11-27', self.previous, self.target)
+        ])
+        self.connection.execute(update_daily_data.INDEX_DDL)
+        self.connection.executemany(
+            'INSERT INTO index_daily(code, date, close, preclose, pctChg) VALUES (?, ?, 10, 10, 0)',
+            [(code, day) for code in self.codes for day in ('2026-11-27', self.previous)],
+        )
+        self.connection.commit()
+
+    @staticmethod
+    def _result(code, day, change='0'):
+        return types.SimpleNamespace(fields=['date', 'code', 'close', 'preclose', 'pctChg'],
+                                     data=[[day, code, '10', '10', change]])
+
+    def test_first_index_failure_does_not_stop_the_rest_and_rerun_only_queries_missing_codes(self):
+        def fetch(_method, *, code, **_):
+            if code == self.codes[0]:
+                return None
+            if code == self.codes[1]:
+                return self._result(code, self.previous)
+            if code == self.codes[2]:
+                return self._result(code, self.target, 'nan')
+            return self._result(code, self.target)
+
+        with patch('core.data.baostock_fetcher_methods._bs_query', side_effect=fetch) as query:
+            self.assertFalse(self.updater.ingest_index('2005-01-01', self.target))
+        self.assertEqual([c.kwargs['code'] for c in query.call_args_list], list(self.codes))
+        self.assertTrue(all(c.kwargs['start_date'] == self.target and c.kwargs['end_date'] == self.target
+                            for c in query.call_args_list))
+        self.assertEqual({code for code, in self.connection.execute(
+            'SELECT code FROM index_daily WHERE date=?', (self.target,))}, set(self.codes[3:]))
+
+        def recover(_method, *, code, **_):
+            return self._result(code, self.target)
+
+        with patch('core.data.baostock_fetcher_methods._bs_query', side_effect=recover) as query:
+            self.assertTrue(self.updater.ingest_index('2005-01-01', self.target))
+            self.assertTrue(self.updater.ingest_index('2005-01-01', self.target))
+        self.assertEqual([c.kwargs['code'] for c in query.call_args_list], list(self.codes[:3]))
+
+    def test_ingest_backfills_an_interior_gap_without_overwriting_current_bars(self):
+        code = self.codes[0]
+        with self.connection:
+            self.connection.execute('DELETE FROM index_daily WHERE code=? AND date=?', (code, self.previous))
+            self.connection.executemany(
+                'INSERT INTO index_daily(code, date, close, preclose, pctChg) VALUES (?, ?, 10, 10, 0)',
+                [(c, self.target) for c in self.codes],
+            )
+        result = self._result(code, self.previous)
+        result.data += self._result(code, self.target, '2').data
+        with patch('core.data.baostock_fetcher_methods._bs_query', return_value=result) as query:
+            self.assertTrue(self.updater.ingest_index('2005-01-01', self.target))
+        query.assert_called_once()
+        self.assertEqual(query.call_args.kwargs['code'], code)
+        self.assertEqual(query.call_args.kwargs['start_date'], self.previous)
+        self.assertEqual(list(self.connection.execute(
+            'SELECT date, pctChg FROM index_daily WHERE code=? AND date>=? ORDER BY date',
+            (code, self.previous),
+        )), [(self.previous, 0.0), (self.target, 0.0)])
+
+    def test_index_only_uses_existing_stock_date_without_running_full_update(self):
+        with patch.object(sys, 'argv', ['update_daily_data.py', '--only-index-macro', '--skip-money',
+                                        '--end', self.target]), \
+                patch.object(self.updater, 'datetime', wraps=datetime) as clock, \
+                patch.object(self.updater, '_run_index_and_macro_step', return_value=False) as index_step, \
+                patch.object(self.updater, 'update_all_stocks') as full_update:
+            clock.now.return_value = datetime(2026, 12, 2, 8)
+            self.assertEqual(self.updater.main(), 1)
+        index_step.assert_called_once_with(True, False, '2005-01-01', index_end=self.target, incremental=True)
+        full_update.assert_not_called()
 
 
 if __name__ == '__main__':

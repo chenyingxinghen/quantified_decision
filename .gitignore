@@ -33,6 +33,10 @@ env/
 *.swo
 *~
 
+# 派生数据（全部可重建，不进版本控制）
+data/
+!data/README.md
+
 # Data files
 data/*.db
 data/*.json

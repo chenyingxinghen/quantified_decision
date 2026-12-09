@@ -1,0 +1,14 @@
+{
+  "layer": "features_b",
+  "family": "B",
+  "features": [
+    "trend_age",
+    "age_since_local_low"
+  ],
+  "years": [
+    "2025",
+    "2026"
+  ],
+  "scale_invariant": true,
+  "written_at": "2026-12-09T01:02:02"
+}

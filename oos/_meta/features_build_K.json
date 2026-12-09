@@ -1,0 +1,35 @@
+{
+  "family": "K",
+  "stats": [
+    {
+      "year": "2025",
+      "rows": 1251474,
+      "columns": 110,
+      "warmup_rows": 2448770,
+      "coverage": {
+        "ts_pos_250": 0.9865,
+        "ts_pos_120": 0.9936,
+        "ts_pos_chg_60": 0.9827,
+        "ts_pos_turn_250": 0.9837,
+        "ts_pos_vol_250": 0.9802,
+        "ts_pos_range_250": 0.9865
+      },
+      "elapsed_s": 50.2
+    },
+    {
+      "year": "2026",
+      "rows": 1171191,
+      "columns": 110,
+      "warmup_rows": 2488048,
+      "coverage": {
+        "ts_pos_250": 0.9869,
+        "ts_pos_120": 0.9936,
+        "ts_pos_chg_60": 0.9829,
+        "ts_pos_turn_250": 0.9849,
+        "ts_pos_vol_250": 0.9816,
+        "ts_pos_range_250": 0.9869
+      },
+      "elapsed_s": 48.8
+    }
+  ]
+}

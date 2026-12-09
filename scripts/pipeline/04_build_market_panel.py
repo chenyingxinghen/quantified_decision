@@ -11,12 +11,14 @@ market_macro_daily 留给 L0 按需加载，本脚本把它们落成一份对齐
 * F 族红线（02 §1.3）：市场级列每天对全部股票同值，在加性模型里零截面
   判别力。本面板**仅供** L0 门控 / beta 基准 / 构造个股级敏感度，不得直接
   拼进 L2 特征。
-* 全量只读；输出 `data/clean/market_daily.parquet`。
+* 原始库只读；现役构建和 `--development` 的行情均截至 Val 末。
+* 默认输出 `data/clean/market_daily.parquet`。
 
-用法： python scripts/pipeline/04_build_market_panel.py
+用法：python scripts/pipeline/04_build_market_panel.py [--development]
 """
 from __future__ import annotations
 
+import argparse
 import json
 import sys
 import time
@@ -26,7 +28,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-ROOT = Path("G:/ai_proj/quantified_research")
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -42,14 +44,18 @@ SENTIMENT_COLS = [
 ]
 
 
-def market_breadth_from_clean() -> pd.DataFrame:
+def market_breadth_from_clean(*, end: str | None = None) -> pd.DataFrame:
     """从 clean 面板按日算全市场等权收益 / 上涨家数占比 / 有效股票数。
 
     只读 date / pctChg / is_suspended 三列，不载入全表面板。
     """
     rows = []
+    filters = None if end is None else [("date", "<=", end)]
     for f in sorted(cfg.CLEAN_DIR.glob("daily_*.parquet")):
-        d = pd.read_parquet(f, columns=["date", "pctChg", "is_suspended"])
+        year = f.stem.removeprefix("daily_")
+        if end is not None and (not year.isdecimal() or int(year) > int(end[:4])):
+            continue
+        d = pd.read_parquet(f, columns=["date", "pctChg", "is_suspended"], filters=filters)
         d = d[d["is_suspended"] == 0]
         g = d.groupby("date")["pctChg"]
         rows.append(pd.DataFrame({
@@ -65,14 +71,21 @@ def market_breadth_from_clean() -> pd.DataFrame:
 
 
 def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--development", action="store_true", help="只读截至 Val 末的行情（现役默认）")
+    args = ap.parse_args()
+    bounded = args.development or cfg.DATA_DIR == cfg.ACTIVE_DATA_DIR
+    end = cfg.SPLIT["val_end"] if bounded else None
     t0 = time.time()
     daily_con = common.ro_connect("daily")
     meta_con = common.ro_connect("meta")
     try:
-        idx = pd.read_sql("SELECT code, date, close, pctChg FROM index_daily", daily_con)
-        cal = pd.read_sql("SELECT DISTINCT date FROM daily_data ORDER BY date", daily_con)
-        sent = pd.read_sql(f"SELECT date, {', '.join(SENTIMENT_COLS)} "
-                           "FROM market_sentiment", meta_con)
+        where = " WHERE date<=?" if end is not None else ""
+        params = None if end is None else (end,)
+        idx = pd.read_sql("SELECT code, date, close, pctChg FROM index_daily" + where, daily_con, params=params)
+        cal = pd.read_sql("SELECT DISTINCT date FROM daily_data" + where + " ORDER BY date", daily_con, params=params)
+        sent = pd.read_sql(f"SELECT date, {', '.join(SENTIMENT_COLS)} FROM market_sentiment" + where,
+                           meta_con, params=params)
         macro_max = meta_con.execute(
             "SELECT MAX(date) FROM market_macro_daily").fetchone()[0]
         ind_max = meta_con.execute(
@@ -108,7 +121,7 @@ def main():
     panel["industry_last_date"] = str(ind_max)
 
     # 指数收益单位转为小数（与 mkt_ret_ew 一致）
-    for c in [c for c in panel.columns if c.endswith("_ret")]:
+    for c in wide_r.columns:
         panel[c] = panel[c] / 100.0
 
     # 排序与覆盖率检查

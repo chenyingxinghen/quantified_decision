@@ -1,0 +1,51 @@
+{
+  "version": "v2",
+  "clean_fingerprint": null,
+  "source_end_by_year": {
+    "2025": null,
+    "2026": null
+  },
+  "generated_at": "2026-12-09 01:18:26",
+  "definition": {
+    "entry": "T+1 收盘，要求 T 日 stage ∈ {UP_START, UP_CONT} 且 trend_strength > 0 且 T+1 可买",
+    "exit": "R1 / R2 / STAGE_EXIT 最早者；不可卖顺延；无固定持有期",
+    "observation_cap": 60,
+    "energy_label": "sign(resid) × |resid|/hold_days × path_eff, clip ±0.05；训练只完成事件",
+    "eval_energy": "完成事件=energy_label；右删失=已观测区间下界；非事件=0；只用于评估",
+    "residual": "market + block 双基准，窗口 T+2..exit，β 固定用 T 日",
+    "survival": "完成事件 event_observed=1；右删失/stuck event_observed=0"
+  },
+  "stage_codes": {
+    "FLAT": 0,
+    "UP_START": 1,
+    "UP_CONT": 2,
+    "UP_LATE": 3,
+    "DOWN_START": 4,
+    "DOWN_CONT": 5,
+    "DOWN_LATE": 6
+  },
+  "years": [
+    2025,
+    2026
+  ],
+  "stats": {
+    "2025": {
+      "rows": 1240438,
+      "can_enter": 343753,
+      "event_observed": 343744,
+      "censored": 9,
+      "stuck": 0,
+      "mean_hold": 5.016331921429901
+    },
+    "2026": {
+      "rows": 1161902,
+      "can_enter": 201690,
+      "event_observed": 201567,
+      "censored": 123,
+      "stuck": 0,
+      "mean_hold": 4.384274211552486
+    }
+  },
+  "total_rows": 2402340,
+  "stage1_scope": "趋势早中段事件标签；stage_label 为训练标签，不进特征"
+}

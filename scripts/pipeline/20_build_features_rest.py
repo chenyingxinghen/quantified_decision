@@ -37,7 +37,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path("G:/ai_proj/quantified_research")
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -213,7 +213,7 @@ def compute(df: pd.DataFrame, breadth: pd.Series, upratio: pd.Series,
     # 估计用收益：停牌日置 NaN，避免旧年份记 0、新年份记 NaN 造成的口径差
     _susp = (df["is_suspended"].fillna(0).astype(bool) | df["pctChg"].isna()).to_numpy()
     df["_ret_est"] = pd.Series(np.where(_susp, np.nan, df["ret_1"]), index=df.index)
-    df["nav"] = (1.0 + df["ret_1"].fillna(0.0)).groupby(df["code"], sort=False).cumprod()
+    df["nav"] = (1.0 + df["ret_1"].mask(_susp, 0.0)).groupby(df["code"], sort=False).cumprod()
     g = df.groupby("code", sort=False)          # nav 赋值后重建，避免取不到新列
 
     # ---------- C 量能 ----------

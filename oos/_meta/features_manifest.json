@@ -1,0 +1,688 @@
+{
+  "layers": {
+    "A": {
+      "name": "动量/趋势",
+      "mechanism": "信息扩散滞后 → 方向延续；不预测拐点、不预测趋势剩余寿命",
+      "window": 60,
+      "features": [
+        "ret_5",
+        "ret_10",
+        "ret_20",
+        "ret_60",
+        "skip1_mom20",
+        "slope20",
+        "r2_20",
+        "dist_high20",
+        "dist_high60"
+      ],
+      "cs_columns": [
+        "ret_5_cs",
+        "ret_10_cs",
+        "ret_20_cs",
+        "ret_60_cs",
+        "skip1_mom20_cs",
+        "slope20_cs",
+        "r2_20_cs",
+        "dist_high20_cs",
+        "dist_high60_cs"
+      ],
+      "definitions": {
+        "ret_5": "nav_t/nav_{t-5}-1（5 交易日动量）",
+        "ret_10": "nav_t/nav_{t-10}-1",
+        "ret_20": "nav_t/nav_{t-20}-1",
+        "ret_60": "nav_t/nav_{t-60}-1",
+        "skip1_mom20": "nav_{t-1}/nav_{t-21}-1（跳过最近 1 日，规避短期反转）",
+        "slope20": "20 日 nav 对时间(0..19)的 OLS 斜率 ÷ 窗口 nav 均值（归一化，尺度不变）",
+        "r2_20": "上述线性回归的 R²（趋势平滑度/强度）",
+        "dist_high20": "nav_t / max(nav_{t-19..t}) - 1（距 20 日高点比例，≤0）",
+        "dist_high60": "nav_t / max(nav_{t-59..t}) - 1（距 60 日高点比例，≤0）"
+      },
+      "source_cols": [
+        "code",
+        "date",
+        "nav",
+        "pctChg",
+        "is_tradable"
+      ],
+      "scale_invariant_check": {
+        "ret_5": 2.45e-16,
+        "ret_10": 2.45e-16,
+        "ret_20": 2.45e-16,
+        "ret_60": 3.47e-16,
+        "skip1_mom20": 2.45e-16,
+        "slope20": 8.19e-16,
+        "r2_20": 2.59e-09,
+        "dist_high20": 2.45e-16,
+        "dist_high60": 2.34e-16
+      },
+      "evidence_card": "data/_meta/evidence_card_A.json",
+      "written_at": "2026-12-09 00:58:42"
+    },
+    "A_prime": {
+      "name": "残差动量（剥市场+行业 beta）",
+      "mechanism": "A 股表观反转很大程度由系统性 beta 驱动；剥离后剩余的动量可能才是信息扩散的真实体现（BigQuant 2015-2025 残差动量 ICIR +0.15）",
+      "window": 60,
+      "features": [
+        "beta_mkt_60",
+        "beta_ind_60",
+        "mom5_resid_bi",
+        "mom20_resid_bi",
+        "mom60_resid_bi",
+        "mom20_resid_mkt",
+        "resid_vol20"
+      ],
+      "definitions": {
+        "beta_mkt_60": "个股对市场等权收益的滚动 60 日 OLS beta",
+        "beta_ind_60": "在剥离市场后，个股对所属行业等权收益的滚动 60 日 OLS beta",
+        "mom5_resid_bi": "残差收益序列(剥市场+行业) 5 期累乘比值",
+        "mom20_resid_bi": "同上 20 期",
+        "mom60_resid_bi": "同上 60 期",
+        "mom20_resid_mkt": "仅剥市场 beta 的残差 20 期动量",
+        "resid_vol20": "残差收益 20 日滚动标准差"
+      },
+      "scale_invariant_check": {
+        "beta_mkt_60": 2.06e-15,
+        "beta_ind_60": 1.72e-15,
+        "mom5_resid_bi": 1.57e-15,
+        "mom20_resid_bi": 1.73e-15,
+        "mom60_resid_bi": 2.45e-15,
+        "mom20_resid_mkt": 1.8e-15,
+        "resid_vol20": 3.53e-15
+      },
+      "evidence_card": "data/_meta/evidence_card_A_prime.json",
+      "written_at": "2026-12-09 00:59:13"
+    },
+    "I": {
+      "name": "趋势质量（路径形态）",
+      "mechanism": "描述价格怎么变的：平滑推进（信息渐进扩散）vs 跳空震荡（情绪堆积）。条件有效：低拥挤区为正、高拥挤区退化。",
+      "window": 60,
+      "features": [
+        "up_ratio_20",
+        "ret20_over_vol20",
+        "body20",
+        "vol_ratio_20_60",
+        "r2_20",
+        "dist_high20",
+        "slope20"
+      ],
+      "new_columns": [
+        "up_ratio_20",
+        "ret20_over_vol20",
+        "body20",
+        "vol_ratio_20_60"
+      ],
+      "reused_columns": [
+        "r2_20",
+        "dist_high20",
+        "slope20"
+      ],
+      "cs_columns": [
+        "up_ratio_20_cs",
+        "ret20_over_vol20_cs",
+        "body20_cs",
+        "vol_ratio_20_60_cs",
+        "r2_20_cs",
+        "dist_high20_cs",
+        "slope20_cs"
+      ],
+      "definitions": {
+        "r2_20": "20 日 nav 对时间 OLS 的 R²（趋势平滑度）[A 族已产出]",
+        "up_ratio_20": "近 20 日 ret>0 的天数占比",
+        "ret20_over_vol20": "20 日对数累计收益 / (20 日收益标准差 × √20)（幅度效率）",
+        "dist_high20": "nav_t / max(nav_{t-19..t}) − 1（距高点比例）[A 族已产出]",
+        "body20": "|close−open|/(high−low) 的 20 日均值（K 线实体占比）",
+        "slope20": "20 日 nav 对时间 OLS 斜率 ÷ 窗口 nav 均值（归一化）[A 族已产出]",
+        "vol_ratio_20_60": "20 日收益标准差 / 60 日收益标准差（波动收缩）"
+      },
+      "source_cols": [
+        "code",
+        "date",
+        "pctChg",
+        "turnover_rate",
+        "amount",
+        "is_limit_up",
+        "open",
+        "high",
+        "low",
+        "close",
+        "preclose",
+        "is_suspended"
+      ],
+      "scale_invariant_check": {
+        "up_ratio_20": 0.0,
+        "ret20_over_vol20": 0.0,
+        "body20": 8.76e-15,
+        "vol_ratio_20_60": 0.0,
+        "turn_ratio_5_20": 0.0,
+        "turn_z60": 0.0,
+        "amt_ratio_5_20": 1.36e-15,
+        "limitup_cnt60": 0.0,
+        "amp_expand": 1.94e-15,
+        "upper20": 1.55e-15,
+        "lower20": 2.36e-15
+      },
+      "status": "入池（诊断验证，非本脚本证据卡）",
+      "evidence_card": "配套日志 05_动量拥挤与可持续趋势诊断.md",
+      "written_at": "2026-12-09 01:00:44",
+      "interaction": "由模型架构学习，特征层不构造手工交互项（C7）"
+    },
+    "J": {
+      "name": "拥挤度（参与强度）",
+      "mechanism": "描述多少人同时在做：换手放大、涨停密集、振幅扩张、残差波动。跨动量组单调最稳，角色是门控/剔除维度。",
+      "window": 60,
+      "features": [
+        "turn_ratio_5_20",
+        "turn_z60",
+        "amt_ratio_5_20",
+        "limitup_cnt60",
+        "amp_expand",
+        "upper20",
+        "lower20",
+        "resid_vol20",
+        "beta_ind_60"
+      ],
+      "new_columns": [
+        "turn_ratio_5_20",
+        "turn_z60",
+        "amt_ratio_5_20",
+        "limitup_cnt60",
+        "amp_expand",
+        "upper20",
+        "lower20"
+      ],
+      "reused_columns": [
+        "resid_vol20",
+        "beta_ind_60"
+      ],
+      "cs_columns": [
+        "turn_ratio_5_20_cs",
+        "turn_z60_cs",
+        "amt_ratio_5_20_cs",
+        "limitup_cnt60_cs",
+        "amp_expand_cs",
+        "upper20_cs",
+        "lower20_cs"
+      ],
+      "definitions": {
+        "resid_vol20": "剥市场+行业 beta 后残差收益的 20 日标准差 [A′ 族已产出]",
+        "beta_ind_60": "剥市场后对行业等权收益的 60 日 OLS beta [A′ 族已产出]",
+        "turn_ratio_5_20": "换手率 5 日均值 / 20 日均值",
+        "turn_z60": "当日换手率 / 过去 60 日换手率中位数",
+        "amt_ratio_5_20": "成交额 5 日均值 / 20 日均值",
+        "limitup_cnt60": "近 60 交易日涨停次数（min_periods=20）",
+        "amp_expand": "振幅 5 日均值 / 20 日均值，振幅=(high−low)/close",
+        "upper20": "上影线 (high−max(open,close))/close 的 20 日均值",
+        "lower20": "下影线 (min(open,close)−low)/close 的 20 日均值"
+      },
+      "source_cols": [
+        "code",
+        "date",
+        "pctChg",
+        "turnover_rate",
+        "amount",
+        "is_limit_up",
+        "open",
+        "high",
+        "low",
+        "close",
+        "preclose",
+        "is_suspended"
+      ],
+      "scale_invariant_check": {
+        "up_ratio_20": 0.0,
+        "ret20_over_vol20": 0.0,
+        "body20": 8.76e-15,
+        "vol_ratio_20_60": 0.0,
+        "turn_ratio_5_20": 0.0,
+        "turn_z60": 0.0,
+        "amt_ratio_5_20": 1.36e-15,
+        "limitup_cnt60": 0.0,
+        "amp_expand": 1.94e-15,
+        "upper20": 1.55e-15,
+        "lower20": 2.36e-15
+      },
+      "status": "入池（诊断验证，非本脚本证据卡）",
+      "evidence_card": "配套日志 05_动量拥挤与可持续趋势诊断.md",
+      "written_at": "2026-12-09 01:00:44",
+      "interaction": "由模型架构学习，特征层不构造手工交互项（C7）"
+    },
+    "B": {
+      "name": "趋势年龄",
+      "mechanism": "阶段感知（目标3降级版），不做拐点预测",
+      "window": 60,
+      "features": [
+        "trend_age",
+        "age_since_local_low"
+      ],
+      "cs_columns": [
+        "trend_age_cs",
+        "age_since_local_low_cs"
+      ],
+      "definitions": {
+        "trend_age": "连续同向天数带符号（收盘涨+ / 跌-），变向重置 ±1，|·|≤20（run-length，纯因果）",
+        "age_since_local_low": "距过去 60 日窗口内 nav 最低交易日的天数（每日重算，因果近似，非事后确认点）"
+      },
+      "source_cols": [
+        "code",
+        "date",
+        "pctChg",
+        "nav"
+      ],
+      "scale_invariant_check": {
+        "trend_age": 0.0,
+        "age_since_local_low": 0.0
+      },
+      "evidence_card": "data/_meta/evidence_card_B.json",
+      "written_at": "2026-12-09 01:02:02"
+    },
+    "C": {
+      "name": "量能",
+      "mechanism": "信息扩散需要成交配合；量价配合度是扩散强度的直接观测。",
+      "window": 60,
+      "features": [
+        "turn_rel20",
+        "amt_chg20",
+        "vol_price_corr20"
+      ],
+      "cs_columns": [
+        "turn_rel20_cs",
+        "amt_chg20_cs",
+        "vol_price_corr20_cs"
+      ],
+      "definitions": {
+        "turn_rel20": "当日换手率 / 20 日换手率均值（相对水平，非 5/20 比）",
+        "amt_chg20": "log(成交额20日均值 / 成交额60日均值)（放量程度，同量纲比值）",
+        "vol_price_corr20": "|日收益| 与成交额的 20 日滚动相关（量价配合）"
+      },
+      "source_cols": [
+        "code",
+        "date",
+        "pctChg",
+        "turnover_rate",
+        "amount",
+        "close",
+        "high",
+        "low",
+        "industry_name",
+        "peTTM",
+        "pbMRQ",
+        "psTTM",
+        "fin_totalShare",
+        "fin_roeAvg",
+        "fin_YOYNI",
+        "fin_npMargin",
+        "fin_liabilityToAsset",
+        "is_suspended",
+        "stale_days",
+        "is_st"
+      ],
+      "scale_invariant_check": {
+        "turn_rel20": 0.0,
+        "amt_chg20": 5.682383825288215e-16,
+        "vol_price_corr20": 8.840647254471091e-13
+      },
+      "evidence_card": "data/_meta/evidence_card_C.json",
+      "status": "已构建，待证据卡验证",
+      "written_at": "2026-12-09 01:04:41"
+    },
+    "D": {
+      "name": "波动/尾部",
+      "mechanism": "突变不可测，但脆弱性可观测：波动水平、波动扩张、回撤深度、收益偏度是脆弱性的代理。",
+      "window": 60,
+      "features": [
+        "vol20",
+        "vol_ratio_d",
+        "max_dd_20",
+        "skew20"
+      ],
+      "cs_columns": [
+        "vol20_cs",
+        "vol_ratio_d_cs",
+        "max_dd_20_cs",
+        "skew20_cs"
+      ],
+      "definitions": {
+        "vol20": "20 日 pctChg 标准差",
+        "vol_ratio_d": "5 日收益标准差 / 20 日收益标准差（波动扩张）",
+        "max_dd_20": "过去 20 日内最大回撤（窗口内 nav 相对其运行最高点的最深跌幅）",
+        "skew20": "20 日收益偏度"
+      },
+      "source_cols": [
+        "code",
+        "date",
+        "pctChg",
+        "turnover_rate",
+        "amount",
+        "close",
+        "high",
+        "low",
+        "industry_name",
+        "peTTM",
+        "pbMRQ",
+        "psTTM",
+        "fin_totalShare",
+        "fin_roeAvg",
+        "fin_YOYNI",
+        "fin_npMargin",
+        "fin_liabilityToAsset",
+        "is_suspended",
+        "stale_days",
+        "is_st"
+      ],
+      "scale_invariant_check": {
+        "vol20": 0.0,
+        "vol_ratio_d": 0.0,
+        "max_dd_20": 0.0,
+        "skew20": 0.0
+      },
+      "evidence_card": "data/_meta/evidence_card_D.json",
+      "status": "已构建，待证据卡验证",
+      "written_at": "2026-12-09 01:04:41"
+    },
+    "E": {
+      "name": "相对位置",
+      "mechanism": "残差收益的直接输入：剥离所属交易块与市场后的个股相对强弱。",
+      "window": 60,
+      "features": [
+        "ind_excess_20",
+        "mkt_excess_20",
+        "ind_ret_rank"
+      ],
+      "cs_columns": [
+        "ind_excess_20_cs",
+        "mkt_excess_20_cs",
+        "ind_ret_rank_cs"
+      ],
+      "definitions": {
+        "ind_excess_20": "个股 20 日收益 − 所属交易块 20 日等权收益",
+        "mkt_excess_20": "个股 20 日收益 − 全市场等权 20 日收益",
+        "ind_ret_rank": "个股 20 日收益在所属交易块内的当日截面分位（0~1）"
+      },
+      "source_cols": [
+        "code",
+        "date",
+        "pctChg",
+        "turnover_rate",
+        "amount",
+        "close",
+        "high",
+        "low",
+        "industry_name",
+        "peTTM",
+        "pbMRQ",
+        "psTTM",
+        "fin_totalShare",
+        "fin_roeAvg",
+        "fin_YOYNI",
+        "fin_npMargin",
+        "fin_liabilityToAsset",
+        "is_suspended",
+        "stale_days",
+        "is_st"
+      ],
+      "scale_invariant_check": {
+        "ind_excess_20": 0.0,
+        "mkt_excess_20": 0.0,
+        "ind_ret_rank": 0.0
+      },
+      "evidence_card": "data/_meta/evidence_card_E.json",
+      "status": "已构建，待证据卡验证",
+      "written_at": "2026-12-09 01:04:41"
+    },
+    "F": {
+      "name": "市场敏感度",
+      "mechanism": "市场状态对个股的作用是异质的，因此只能用个股级敏感度，不能用市场级水平值（后者每天对所有股票同值，加性模型里只贡献常数，零横截面判别力）。",
+      "window": 60,
+      "features": [
+        "breadth_sens60",
+        "upratio_sens60"
+      ],
+      "cs_columns": [
+        "breadth_sens60_cs",
+        "upratio_sens60_cs"
+      ],
+      "definitions": {
+        "breadth_sens60": "个股日收益对 breadth_ma20 日变化的 60 日滚动相关",
+        "upratio_sens60": "个股日收益对市场上涨家数占比的 60 日滚动相关"
+      },
+      "source_cols": [
+        "code",
+        "date",
+        "pctChg",
+        "turnover_rate",
+        "amount",
+        "close",
+        "high",
+        "low",
+        "industry_name",
+        "peTTM",
+        "pbMRQ",
+        "psTTM",
+        "fin_totalShare",
+        "fin_roeAvg",
+        "fin_YOYNI",
+        "fin_npMargin",
+        "fin_liabilityToAsset",
+        "is_suspended",
+        "stale_days",
+        "is_st"
+      ],
+      "scale_invariant_check": {
+        "breadth_sens60": 0.0,
+        "upratio_sens60": 0.0
+      },
+      "evidence_card": "data/_meta/evidence_card_F.json",
+      "status": "已构建，待证据卡验证",
+      "written_at": "2026-12-09 01:04:41",
+      "caveat": "严格个股级敏感度；禁止把市场级水平值直接入加性模型。"
+    },
+    "G": {
+      "name": "估值/规模",
+      "mechanism": "控制风格暴露：估值与规模是横截面上最稳定的风格维度。",
+      "window": 60,
+      "features": [
+        "pe_ttm",
+        "pb_mrq",
+        "ps_ttm",
+        "log_mktcap"
+      ],
+      "cs_columns": [
+        "pe_ttm_cs",
+        "pb_mrq_cs",
+        "ps_ttm_cs",
+        "log_mktcap_cs"
+      ],
+      "definitions": {
+        "pe_ttm": "市盈率 TTM，负值（亏损）置 NaN；原值保留，模型用 _cs",
+        "pb_mrq": "市净率 MRQ，负值置 NaN",
+        "ps_ttm": "市销率 TTM",
+        "log_mktcap": "log(fin_totalShare × close)；close 为复权价，**不满足严格尺度不变**，模型输入用 _cs"
+      },
+      "source_cols": [
+        "code",
+        "date",
+        "pctChg",
+        "turnover_rate",
+        "amount",
+        "close",
+        "high",
+        "low",
+        "industry_name",
+        "peTTM",
+        "pbMRQ",
+        "psTTM",
+        "fin_totalShare",
+        "fin_roeAvg",
+        "fin_YOYNI",
+        "fin_npMargin",
+        "fin_liabilityToAsset",
+        "is_suspended",
+        "stale_days",
+        "is_st"
+      ],
+      "scale_invariant_check": {
+        "pe_ttm": 0.0,
+        "pb_mrq": 0.0,
+        "ps_ttm": 0.0,
+        "log_mktcap": 1.9879
+      },
+      "evidence_card": "data/_meta/evidence_card_G.json",
+      "status": "已构建，待证据卡验证",
+      "written_at": "2026-12-09 01:04:41",
+      "caveat": "log_mktcap 用复权 close，不满足严格尺度不变；模型输入必须用 _cs 截面分位。"
+    },
+    "H": {
+      "name": "基本面",
+      "mechanism": "低频质量暴露；按 pub_date as-of 取用，防前视。",
+      "window": 60,
+      "features": [
+        "roe_avg",
+        "yoy_ni",
+        "np_margin",
+        "liab_to_asset"
+      ],
+      "cs_columns": [
+        "roe_avg_cs",
+        "yoy_ni_cs",
+        "np_margin_cs",
+        "liab_to_asset_cs"
+      ],
+      "definitions": {
+        "roe_avg": "净资产收益率（fin_roeAvg，as-of pub_date）",
+        "yoy_ni": "净利润同比增速（fin_YOYNI）",
+        "np_margin": "净利率（fin_npMargin）",
+        "liab_to_asset": "资产负债率（fin_liabilityToAsset）"
+      },
+      "source_cols": [
+        "code",
+        "date",
+        "pctChg",
+        "turnover_rate",
+        "amount",
+        "close",
+        "high",
+        "low",
+        "industry_name",
+        "peTTM",
+        "pbMRQ",
+        "psTTM",
+        "fin_totalShare",
+        "fin_roeAvg",
+        "fin_YOYNI",
+        "fin_npMargin",
+        "fin_liabilityToAsset",
+        "is_suspended",
+        "stale_days",
+        "is_st"
+      ],
+      "scale_invariant_check": {
+        "roe_avg": 0.0,
+        "yoy_ni": 0.0,
+        "np_margin": 0.0,
+        "liab_to_asset": 0.0
+      },
+      "evidence_card": "data/_meta/evidence_card_H.json",
+      "status": "已构建，待证据卡验证",
+      "written_at": "2026-12-09 01:04:41"
+    },
+    "L": {
+      "name": "流动性与风险状态",
+      "mechanism": "停牌与 ST 是可观测的流动性/风险状态，设计明确列为模型输入；它们不是收益预测源，而是让模型区分「价格信号在不可交易状态下失效」。",
+      "window": 60,
+      "features": [
+        "stale_days",
+        "is_st"
+      ],
+      "cs_columns": [
+        "stale_days_cs",
+        "is_st_cs"
+      ],
+      "definitions": {
+        "stale_days": "连续停牌交易日数（全历史累计，当日停牌则 ≥1）",
+        "is_st": "当日是否 ST（0/1，来自涨跌停限价表的 as-of 记录）"
+      },
+      "source_cols": [
+        "code",
+        "date",
+        "pctChg",
+        "turnover_rate",
+        "amount",
+        "close",
+        "high",
+        "low",
+        "industry_name",
+        "peTTM",
+        "pbMRQ",
+        "psTTM",
+        "fin_totalShare",
+        "fin_roeAvg",
+        "fin_YOYNI",
+        "fin_npMargin",
+        "fin_liabilityToAsset",
+        "is_suspended",
+        "stale_days",
+        "is_st"
+      ],
+      "scale_invariant_check": {
+        "stale_days": 0.0,
+        "is_st": 0.0
+      },
+      "evidence_card": "data/_meta/evidence_card_L.json",
+      "status": "已构建，待证据卡验证",
+      "written_at": "2026-12-09 01:04:41"
+    },
+    "K": {
+      "name": "时序相对位置",
+      "mechanism": "个股相对自身长期历史的位置，与截面维度正交的第二空间轴",
+      "window": 250,
+      "features": [
+        "ts_pos_250",
+        "ts_pos_120",
+        "ts_pos_chg_60",
+        "ts_pos_turn_250",
+        "ts_pos_vol_250",
+        "ts_pos_range_250"
+      ],
+      "cs_columns": [
+        "ts_pos_250_cs",
+        "ts_pos_120_cs",
+        "ts_pos_chg_60_cs",
+        "ts_pos_turn_250_cs",
+        "ts_pos_vol_250_cs",
+        "ts_pos_range_250_cs"
+      ],
+      "definitions": {
+        "ts_pos_250": "nav 在过去 250 交易日的时序分位（0~1）",
+        "ts_pos_120": "nav 在过去 120 交易日的时序分位（0~1）",
+        "ts_pos_chg_60": "ts_pos_250 相对 60 个交易日前的变化（−1~1）",
+        "ts_pos_turn_250": "当日换手率在过去 250 日中的时序分位",
+        "ts_pos_vol_250": "20 日滚动波动率在过去 250 日中的时序分位",
+        "ts_pos_range_250": "nav 在过去 250 日 [min,max] 区间中的位置（0=最低,1=最高）"
+      },
+      "source_cols": [
+        "code",
+        "date",
+        "pctChg",
+        "nav",
+        "turnover_rate",
+        "is_suspended"
+      ],
+      "scale_invariant_check": {
+        "ts_pos_250": 0.0,
+        "ts_pos_120": 0.0,
+        "ts_pos_chg_60": 0.0,
+        "ts_pos_turn_250": 0.0,
+        "ts_pos_vol_250": 0.0,
+        "ts_pos_range_250": 8.88e-16
+      },
+      "evidence_card": "data/_meta/evidence_card_K.json",
+      "status": "已构建，待证据卡验证",
+      "written_at": "2026-12-09 01:06:23"
+    }
+  },
+  "years": [
+    "2025",
+    "2026"
+  ],
+  "note": "面板按列增量扩展；已存在列不得原地改写语义。模型输入用 _cs 列。"
+}

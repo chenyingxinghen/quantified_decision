@@ -1,0 +1,38 @@
+{
+  "family": "A_prime",
+  "stats": [
+    {
+      "year": "2025",
+      "rows": 1251474,
+      "columns": 28,
+      "coverage": {
+        "beta_mkt_60": 0.9965,
+        "beta_ind_60": 0.9936,
+        "mom5_resid_bi": 0.9996,
+        "mom20_resid_bi": 0.9986,
+        "mom60_resid_bi": 0.996,
+        "mom20_resid_mkt": 0.9986,
+        "resid_vol20": 0.9959
+      },
+      "size_mb": 222.37,
+      "elapsed_s": 14.3
+    },
+    {
+      "year": "2026",
+      "rows": 1171191,
+      "columns": 28,
+      "coverage": {
+        "beta_mkt_60": 0.9968,
+        "beta_ind_60": 0.9939,
+        "mom5_resid_bi": 0.9997,
+        "mom20_resid_bi": 0.9987,
+        "mom60_resid_bi": 0.9959,
+        "mom20_resid_mkt": 0.9987,
+        "resid_vol20": 0.9969
+      },
+      "size_mb": 211.86,
+      "elapsed_s": 12.4
+    }
+  ],
+  "scale_invariant_max_rel": 3.53e-15
+}

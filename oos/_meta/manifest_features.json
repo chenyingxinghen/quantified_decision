@@ -1,0 +1,12 @@
+{
+  "layer": "features",
+  "family": "A",
+  "total_features": 9,
+  "years": [
+    "2025",
+    "2026"
+  ],
+  "scale_invariant": true,
+  "schema_version": 1,
+  "written_at": "2026-12-09T00:58:42"
+}

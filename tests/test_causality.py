@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path("G:/ai_proj/quantified_research")
+ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -108,8 +108,8 @@ def prep_aprime(df: pd.DataFrame, m):
     ind = m.load_industry_ret()
     ind_stack = ind.stack(future_stack=True)
     d = df.copy()
-    d["ret"] = d["pctChg"].fillna(0.0) / 100.0
     d["susp"] = (d["is_suspended"].fillna(0).astype(bool) | d["pctChg"].isna()).to_numpy()
+    d["ret"] = d["pctChg"].mask(d["susp"], 0.0) / 100.0
     d["rm"] = d["date"].map(mkt).fillna(0.0)
     key = pd.MultiIndex.from_arrays([d["date"], d["industry_name"]])
     d["ri"] = ind_stack.reindex(key).to_numpy()

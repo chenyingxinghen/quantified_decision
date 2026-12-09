@@ -1,0 +1,16 @@
+{
+  "layer": "clean",
+  "fingerprint_sha256": "62a87ae9e5ffe66b",
+  "total_rows": 2422665,
+  "years": [
+    "2025",
+    "2026"
+  ],
+  "schema_version": 1,
+  "source_end": null,
+  "years_built": [
+    "2025",
+    "2026"
+  ],
+  "written_at": "2026-12-09T00:57:32"
+}

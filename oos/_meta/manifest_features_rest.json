@@ -1,0 +1,41 @@
+{
+  "family": [
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "L"
+  ],
+  "features": [
+    "turn_rel20",
+    "amt_chg20",
+    "vol_price_corr20",
+    "vol20",
+    "vol_ratio_d",
+    "max_dd_20",
+    "skew20",
+    "ind_excess_20",
+    "mkt_excess_20",
+    "ind_ret_rank",
+    "breadth_sens60",
+    "upratio_sens60",
+    "pe_ttm",
+    "pb_mrq",
+    "ps_ttm",
+    "log_mktcap",
+    "roe_avg",
+    "yoy_ni",
+    "np_margin",
+    "liab_to_asset",
+    "stale_days",
+    "is_st"
+  ],
+  "years": [
+    "2025",
+    "2026"
+  ],
+  "scale_invariant_max_rel": 8.840647254471091e-13,
+  "written_at": "2026-12-09T01:04:41"
+}

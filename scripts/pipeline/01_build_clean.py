@@ -6,7 +6,7 @@
 
 设计要点
 --------
-* 原始库一律 mode=ro；写操作只落 data/ 与 logs/。
+* 原始库一律 mode=ro；现役产物与日志只写入 data/。
 * **保留全量行 + 打标志位**，不物理删除。理由：nav 需要连续交易日历、
   停牌日须填 0 收益而非跳过；下游需要知道"哪天不可交易"。
   逻辑过滤在 Sample 层按 is_tradable 执行。
@@ -17,9 +17,11 @@
 
 用法
 ----
-    python scripts/pipeline/01_build_clean.py                # 全量
-    python scripts/pipeline/01_build_clean.py --years 2024 2025
-    python scripts/pipeline/01_build_clean.py --dry-run      # 只出指纹和质量抽样
+    python scripts/pipeline/01_build_clean.py                # 现役数据截至 Val 末
+    python scripts/pipeline/01_build_clean.py --years 2023 2024
+    python scripts/pipeline/01_build_clean.py --dry-run       # 只比对指纹
+
+`--development` 显式启用同一边界，也可用于隔离复现目录。
 """
 from __future__ import annotations
 
@@ -33,7 +35,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path("G:/ai_proj/quantified_research")
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -44,20 +46,22 @@ LOG = common.get_logger("clean", "build_clean.log")
 
 
 # ---------------------------------------------------------------- 轻量全历史表
-def load_nav_frame(con) -> tuple[pd.DataFrame, list[str], dict]:
+def load_nav_frame(con, *, end: str | None = None) -> tuple[pd.DataFrame, list[str], dict]:
     """读全历史 (code, date, pctChg, tradestatus)，构造 nav / stale_days / 交易日历。
 
     只取 4 列，约 1500 万行；nav 必须全历史连续，不能按年重置。
     """
     t0 = time.time()
     LOG.info("读取轻量全历史表 (code,date,pctChg,tradestatus) ...")
-    df = pd.read_sql(
-        "SELECT code, date, pctChg, tradestatus FROM daily_data", con)
+    query = "SELECT code, date, pctChg, tradestatus FROM daily_data"
+    df = pd.read_sql(query if end is None else query + " NOT INDEXED WHERE date<=?", con,
+                     params=None if end is None else (end,))
     LOG.info("  读入 %d 行，耗时 %.1fs", len(df), time.time() - t0)
 
+    df["pctChg"] = pd.to_numeric(df["pctChg"], errors="coerce")
+    df["tradestatus"] = pd.to_numeric(df["tradestatus"], errors="coerce")
     df["suspended"] = (df["tradestatus"].fillna(0) != 1) | df["pctChg"].isna()
-    # 停牌日填 0 收益（不跳过），这是 02 §2.2 的定案
-    df["ret"] = (df["pctChg"].fillna(0.0) / 100.0).clip(lower=-0.99)
+    df["ret"] = (df["pctChg"].mask(df["suspended"], 0.0) / 100.0).clip(lower=-0.99)
 
     df = df.sort_values(["code", "date"], kind="stable").reset_index(drop=True)
     g = df.groupby("code", sort=False, observed=True)
@@ -89,7 +93,7 @@ def load_basic(con) -> pd.DataFrame:
     return df
 
 
-def load_asof_sources():
+def load_asof_sources(*, end: str | None = None):
     """返回 (finance dict, industry df, limit df)，日期统一为 datetime。"""
     fin_con = common.ro_connect("finance")
     meta_con = common.ro_connect("meta")
@@ -98,7 +102,8 @@ def load_asof_sources():
         finance = {}
         for table, cols in cfg.FINANCE_TABLES.items():
             q = f"SELECT code, pub_date, stat_date, {', '.join(cols)} FROM {table}"
-            f = pd.read_sql(q, fin_con)
+            f = pd.read_sql(q if end is None else q + " WHERE pub_date<=?", fin_con,
+                            params=None if end is None else (end,))
             # 上游存在空字符串等脏值，统一转数值，避免 object dtype 写 Parquet 失败
             for c in cols:
                 f[c] = pd.to_numeric(f[c], errors="coerce")
@@ -121,9 +126,9 @@ def load_asof_sources():
             LOG.info("  财务 %-18s %7d 行, pub_date %s ~ %s",
                      table, len(f), f["pub_date"].min(), f["pub_date"].max())
 
-        ind = pd.read_sql(
-            "SELECT code, update_date, industry, industry_classification "
-            "FROM stock_industry", meta_con)
+        q = "SELECT code, update_date, industry, industry_classification FROM stock_industry"
+        ind = pd.read_sql(q if end is None else q + " WHERE update_date<=?", meta_con,
+                          params=None if end is None else (end,))
         ind["upd_dt"] = pd.to_datetime(ind["update_date"], errors="coerce")
         ind = (ind.dropna(subset=["upd_dt"])
                .sort_values("upd_dt", kind="stable").reset_index(drop=True))
@@ -132,9 +137,9 @@ def load_asof_sources():
         LOG.info("  行业快照 %d 行, update_date %s ~ %s",
                  len(ind), ind["update_date"].min(), ind["update_date"].max())
 
-        lim = pd.read_sql(
-            "SELECT date, board, is_st, limit_pct, inferred FROM price_limit_history",
-            daily_con)
+        q = "SELECT date, board, is_st, limit_pct, inferred FROM price_limit_history"
+        lim = pd.read_sql(q if end is None else q + " WHERE date<=?", daily_con,
+                          params=None if end is None else (end,))
         lim["lim_dt"] = pd.to_datetime(lim["date"], errors="coerce")
         lim = (lim.dropna(subset=["lim_dt"])
                .sort_values("lim_dt", kind="stable").reset_index(drop=True))
@@ -368,8 +373,14 @@ def verify(df: pd.DataFrame, label: str) -> list[str]:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--years", nargs="*", default=None, help="只处理指定年份")
-    ap.add_argument("--dry-run", action="store_true", help="只出指纹，不写 parquet")
+    ap.add_argument("--dry-run", action="store_true", help="只比对指纹，不写 parquet")
+    ap.add_argument("--development", action="store_true", help="只读截至 Val 末的行情（现役默认）")
     args = ap.parse_args()
+    bounded = args.development or cfg.DATA_DIR == cfg.ACTIVE_DATA_DIR
+    end = cfg.SPLIT["val_end"] if bounded else None
+    if end is not None and any(not y.isdecimal() or not 2009 <= int(y) <= int(end[:4])
+                               for y in (args.years or ())):
+        ap.error("开发期年份必须在 2009 至验证期末之间")
 
     t_all = time.time()
     LOG.info("=" * 70)
@@ -394,12 +405,12 @@ def main():
         basic = load_basic(meta_con)
     finally:
         meta_con.close()
-    finance, ind, lim = load_asof_sources()
+    finance, ind, lim = load_asof_sources(end=end)
     limit_max_dt = pd.Timestamp(lim["lim_dt"].max())
 
     con = common.ro_connect("daily")
     try:
-        nav_all, cal, first_day = load_nav_frame(con)
+        nav_all, cal, first_day = load_nav_frame(con, end=end)
         years = args.years or sorted(nav_all["year"].unique().tolist())
         nav_by_year = {y: g.drop(columns="year")
                        for y, g in nav_all.groupby("year", sort=True)}
@@ -477,7 +488,7 @@ def main():
     common.write_manifest("clean", {
         "layer": "clean", "fingerprint_sha256": fp["fingerprint_sha256"],
         "total_rows": int(total_rows), "years": [s["year"] for s in all_stats],
-        "schema_version": 1,
+        "schema_version": 1, "source_end": end, "years_built": years,
     })
     out = cfg.META_DIR / "quality_report_clean.json"
     out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")

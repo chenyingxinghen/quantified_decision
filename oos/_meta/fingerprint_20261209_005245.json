@@ -1,0 +1,83 @@
+{
+  "generated_at": "2026-12-09T00:52:39",
+  "databases": {
+    "daily": {
+      "path": "G:/ai_proj/quantified_research/database/stock_daily.db",
+      "size_bytes": 3509317632,
+      "mtime": "2026-12-08T20:59:52",
+      "tables": {
+        "daily_data": {
+          "row_count": 15049333,
+          "max_date": "2026-12-08"
+        },
+        "adjust_factor": {
+          "row_count": 53173,
+          "max_date": "2026-12-02"
+        },
+        "index_daily": {
+          "row_count": 30642,
+          "max_date": "2026-12-08"
+        },
+        "price_limit_history": {
+          "row_count": 14318,
+          "max_date": "2026-08-18"
+        }
+      }
+    },
+    "finance": {
+      "path": "G:/ai_proj/quantified_research/database/stock_finance.db",
+      "size_bytes": 193613824,
+      "mtime": "2026-12-07T19:52:53",
+      "tables": {
+        "profit_ability": {
+          "row_count": 245024,
+          "max_date": "2026-11-13"
+        },
+        "growth_ability": {
+          "row_count": 245014,
+          "max_date": "2026-11-13"
+        },
+        "balance_ability": {
+          "row_count": 245006,
+          "max_date": "2026-11-13"
+        },
+        "dupont": {
+          "row_count": 245005,
+          "max_date": "2026-11-13"
+        },
+        "performance_forecast": {
+          "row_count": 106589,
+          "max_date": "2026-08-14"
+        }
+      }
+    },
+    "meta": {
+      "path": "G:/ai_proj/quantified_research/database/stock_meta.db",
+      "size_bytes": 41377792,
+      "mtime": "2026-12-08T21:18:34",
+      "tables": {
+        "stock_basic": {
+          "row_count": 5567,
+          "max_date": "2026-12-07 18:34:10"
+        },
+        "stock_industry": {
+          "row_count": 269409,
+          "max_date": "2026-09-28"
+        },
+        "market_sentiment": {
+          "row_count": 4300,
+          "max_date": "2026-12-08"
+        },
+        "market_macro_daily": {
+          "row_count": 4469,
+          "max_date": "2026-08-24"
+        },
+        "macro_money_supply": {
+          "row_count": 263,
+          "max_date": "2026-11"
+        }
+      }
+    }
+  },
+  "fingerprint_sha256": "62a87ae9e5ffe66b"
+}

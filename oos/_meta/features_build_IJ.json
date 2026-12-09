@@ -1,0 +1,48 @@
+{
+  "family": "IJ",
+  "stats": [
+    {
+      "year": "2025",
+      "rows": 1251474,
+      "columns": 50,
+      "warmup_rows": 1236574,
+      "coverage": {
+        "up_ratio_20": 0.9945,
+        "ret20_over_vol20": 0.9941,
+        "body20": 0.993,
+        "vol_ratio_20_60": 0.9921,
+        "turn_ratio_5_20": 0.9936,
+        "turn_z60": 0.9956,
+        "amt_ratio_5_20": 0.9936,
+        "limitup_cnt60": 0.9987,
+        "amp_expand": 0.9985,
+        "upper20": 0.999,
+        "lower20": 0.999
+      },
+      "size_mb": 386.32,
+      "elapsed_s": 43.4
+    },
+    {
+      "year": "2026",
+      "rows": 1171191,
+      "columns": 50,
+      "warmup_rows": 1251474,
+      "coverage": {
+        "up_ratio_20": 0.9956,
+        "ret20_over_vol20": 0.9953,
+        "body20": 0.994,
+        "vol_ratio_20_60": 0.9931,
+        "turn_ratio_5_20": 0.995,
+        "turn_z60": 0.9964,
+        "amt_ratio_5_20": 0.995,
+        "limitup_cnt60": 0.9988,
+        "amp_expand": 0.9987,
+        "upper20": 0.9991,
+        "lower20": 0.9991
+      },
+      "size_mb": 368.11,
+      "elapsed_s": 43.4
+    }
+  ],
+  "scale_invariant_max_rel": 8.76e-15
+}

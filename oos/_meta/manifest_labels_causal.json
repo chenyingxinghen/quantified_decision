@@ -1,0 +1,42 @@
+{
+  "years": [
+    2025,
+    2026
+  ],
+  "stats": {
+    "2025": {
+      "rows": 1240438,
+      "can_enter": 530641,
+      "event_observed": 530592,
+      "censored": 49,
+      "stuck": 10,
+      "mean_hold": 6.445464688498884,
+      "median_hold": 5.0,
+      "mean_event_return": 0.008556329230923922,
+      "median_event_return": -0.010704999999999965,
+      "exit_mix": {
+        "R2": 0.5143,
+        "R1": 0.3636,
+        "TRAIL": 0.1221
+      }
+    },
+    "2026": {
+      "rows": 1161902,
+      "can_enter": 393717,
+      "event_observed": 387090,
+      "censored": 6627,
+      "stuck": 7,
+      "mean_hold": 6.1949572450851225,
+      "median_hold": 4.0,
+      "mean_event_return": -0.005068142646737401,
+      "median_event_return": -0.02052786760293196,
+      "exit_mix": {
+        "R1": 0.4528,
+        "R2": 0.4016,
+        "TRAIL": 0.1455
+      }
+    }
+  },
+  "spec": "causal ruler: R1/R2/TRAIL/CAP, no future pivot",
+  "elapsed_s": 225.6
+}

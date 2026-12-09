@@ -7,7 +7,8 @@
 - 完成事件构造 energy_label；
 - 右删失样本提供 survival 目标，不提供固定窗口收益梯度。
 
-输出：data/labels_v2/labels_YYYY.parquet + data/_meta/manifest_labels_v2.json
+默认输出：data/labels/labels_YYYY.parquet + data/_meta/manifest_labels_v2.json。
+现役构建与 `--development` 均按 Train/Val 边界截断标签输入。
 """
 from __future__ import annotations
 
@@ -21,12 +22,13 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path("G:/ai_proj/quantified_research")
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import labels as lb  # noqa: E402
 from config import pipeline as cfg  # noqa: E402
+from core.data.calendar import development_label_end  # noqa: E402
 from scripts import common  # noqa: E402
 
 LOG = common.get_logger("labels_v2", "labels_v2.log")
@@ -39,12 +41,15 @@ CLEAN_COLS = [
 STAGE_CODE = {s: i for i, s in enumerate(lb.STAGES)}
 
 
-def _read_window(year: int) -> pd.DataFrame:
+def _read_window(year: int, end: str | None = None) -> pd.DataFrame:
     parts = []
     for y in (year - 1, year, year + 1):
+        if end is not None and y > int(end[:4]):
+            break
         p = cfg.CLEAN_DIR / f"daily_{y}.parquet"
         if p.exists():
-            parts.append(pd.read_parquet(p, columns=CLEAN_COLS))
+            parts.append(pd.read_parquet(p, columns=CLEAN_COLS,
+                                         filters=None if end is None else [("date", "<=", end)]))
     if not parts:
         return pd.DataFrame()
     return (pd.concat(parts, ignore_index=True)
@@ -70,9 +75,9 @@ def _reindex_gaps(df: pd.DataFrame) -> pd.DataFrame:
         g2["date"] = [cal[p] for p in g2["_p"]]
         for c in ["nav", "close", "high", "low", "preclose", "industry_name"]:
             g2[c] = g2[c].ffill()
-        g2["pctChg"] = g2["pctChg"].fillna(0.0)
-        for c in ["is_tradable", "is_buyable", "is_sellable", "is_suspended",
-                  "is_new", "is_outlier"]:
+        g2["is_suspended"] = g2["is_suspended"].fillna(True).astype("int8")
+        g2["pctChg"] = g2["pctChg"].where(~g2["is_suspended"].astype(bool))
+        for c in ["is_tradable", "is_buyable", "is_sellable", "is_new", "is_outlier"]:
             g2[c] = g2[c].fillna(False).astype("int8")
         parts.append(g2)
     return (pd.concat(parts, ignore_index=True)
@@ -80,7 +85,8 @@ def _reindex_gaps(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _attach_block(df: pd.DataFrame) -> pd.DataFrame:
-    ib = pd.read_parquet(cfg.BLOCKS_DIR / "industry_block.parquet")
+    horizon = str(df["date"].max())
+    ib = pd.read_parquet(cfg.BLOCKS_DIR / "industry_block.parquet", filters=[("date", "<=", horizon)])
     ib["block_id"] = ib["block_id"].astype("int64")
     cal = pd.Index(sorted(df["date"].unique()))
     wide = (ib.pivot_table(index="date", columns="industry_name", values="block_id",
@@ -93,7 +99,8 @@ def _attach_block(df: pd.DataFrame) -> pd.DataFrame:
 
     pc = df["pctChg"].clip(-21.0, 21.0).fillna(0.0)
     keep = (~df["is_new"].fillna(False).to_numpy(dtype=bool)
-            & ~df["is_outlier"].fillna(False).to_numpy(dtype=bool))
+            & ~df["is_outlier"].fillna(False).to_numpy(dtype=bool)
+            & ~df["is_suspended"].fillna(True).to_numpy(dtype=bool) & df["pctChg"].notna().to_numpy())
     pcm = pd.Series(np.where(keep, pc, np.nan), index=df.index)
     gb = pcm.groupby([df["date"], df["block_id"]])
     s, c = gb.transform("sum"), gb.transform("count")
@@ -107,18 +114,21 @@ def _attach_block(df: pd.DataFrame) -> pd.DataFrame:
     df["block_ret"] = np.where(np.isfinite(blk), blk, ind)
     df["block_src"] = np.where(np.isfinite(blk), "block",
                                np.where(np.isfinite(ind), "industry", "none"))
-    mk = pd.read_parquet(cfg.CLEAN_DIR / "market_daily.parquet", columns=["date", "mkt_ret_ew"])
+    mk = pd.read_parquet(cfg.CLEAN_DIR / "market_daily.parquet", columns=["date", "mkt_ret_ew"],
+                         filters=[("date", "<=", horizon)])
     return df.merge(mk, on="date", how="left").sort_values(["code", "date"]).reset_index(drop=True)
 
 
 def _rolling_beta_joint(g: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    y = g["pctChg"].clip(-21.0, 21.0).fillna(0.0).to_numpy(float) / 100.0
+    y = g["pctChg"].clip(-21.0, 21.0).to_numpy(float) / 100.0
     m = g["mkt_ret_ew"].to_numpy(float)
     b = g["block_ret"].to_numpy(float)
     ex = b - m
     ok = (~g["is_new"].fillna(False).to_numpy(dtype=bool)
           & ~g["is_outlier"].fillna(False).to_numpy(dtype=bool))
-    valid = np.isfinite(ex) & np.isfinite(m) & ok
+    valid = (np.isfinite(y) & np.isfinite(ex) & np.isfinite(m) & ok
+             & ~g["is_suspended"].fillna(True).to_numpy(dtype=bool))
+    y, m, ex = (np.where(valid, a, 0.0) for a in (y, m, ex))
     n = len(g)
     out_m = np.full(n, np.nan)
     out_b = np.full(n, np.nan)
@@ -339,8 +349,8 @@ def _event_for_signal(
     return out
 
 
-def build_year(year: int) -> pd.DataFrame:
-    df = _read_window(year)
+def build_year(year: int, *, end: str | None = None) -> pd.DataFrame:
+    df = _read_window(year, end)
     if df.empty:
         return pd.DataFrame()
     df = _reindex_gaps(df)
@@ -356,9 +366,9 @@ def build_year(year: int) -> pd.DataFrame:
         if not mask_year.any():
             continue
         nav = g["nav"].to_numpy(float)
-        pct = g["pctChg"].fillna(0.0).to_numpy(float)
+        pct = g["pctChg"].mask(g["is_suspended"].astype(bool), 0.0).fillna(0.0).to_numpy(float)
         ma = g["ma20"].to_numpy(float)
-        ex = (g["pctChg"].fillna(0.0).to_numpy(float) / 100.0 - g["block_ret"].to_numpy(float))
+        ex = pct / 100.0 - g["block_ret"].to_numpy(float)
         sell = g["is_sellable"].fillna(False).to_numpy(dtype=bool)
         trad = g["is_tradable"].fillna(False).to_numpy(dtype=bool)
         buy = g["is_buyable"].fillna(False).to_numpy(dtype=bool)
@@ -410,10 +420,10 @@ def build_year(year: int) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=cols)
 
 
-def _worker(year: int) -> tuple[int, int, dict]:
-    d = build_year(year)
+def _worker(year: int, end: str | None) -> tuple[int, int, dict]:
+    d = build_year(year, end=end)
     if not d.empty:
-        d.to_parquet(cfg.LABELS_V2_DIR / f"labels_{year}.parquet", engine="pyarrow",
+        d.to_parquet(cfg.LABELS_DIR / f"labels_{year}.parquet", engine="pyarrow",
                      compression="zstd", index=False)
     stats = {
         "rows": int(len(d)),
@@ -431,21 +441,32 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--years", nargs="*", type=int, default=None)
     ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--development", action="store_true", help="按训练/验证边界截断标签输入（现役默认）")
     args = ap.parse_args()
+    bounded = args.development or cfg.DATA_DIR == cfg.ACTIVE_DATA_DIR
 
     t0 = time.time()
-    cfg.LABELS_V2_DIR.mkdir(parents=True, exist_ok=True)
     years = args.years or [int(p.stem.split("_")[1]) for p in sorted(cfg.CLEAN_DIR.glob("daily_*.parquet"))]
+    if bounded and any(not 2009 <= y <= int(cfg.SPLIT["val_end"][:4]) for y in years):
+        ap.error("开发期标签年份必须在 2009 至验证期末之间")
+    clean_fp = None
+    if bounded:
+        clean = json.loads((cfg.META_DIR / "manifest_clean.json").read_text(encoding="utf-8"))
+        if clean.get("source_end") != cfg.SPLIT["val_end"]:
+            ap.error("缺少已按开发期截断的 clean 清单")
+        clean_fp = clean["fingerprint_sha256"]
+    ends = {y: development_label_end(y) if bounded else None for y in years}
+    cfg.LABELS_DIR.mkdir(parents=True, exist_ok=True)
     stats: dict[int, dict] = {}
     if args.workers <= 1:
         for y in years:
-            yr, n, st = _worker(y)
+            yr, n, st = _worker(y, ends[y])
             stats[yr] = st
             LOG.info("%d: %d 行 | 可入场 %d | 完成事件 %d | 卡死 %d | 均持有 %s",
                      yr, n, st["can_enter"], st["event_observed"], st["stuck"], st["mean_hold"])
     else:
         with ProcessPoolExecutor(max_workers=args.workers) as ex:
-            futs = {ex.submit(_worker, y): y for y in years}
+            futs = {ex.submit(_worker, y, ends[y]): y for y in years}
             for fut in as_completed(futs):
                 yr, n, st = fut.result()
                 stats[yr] = st
@@ -454,17 +475,21 @@ def main() -> int:
 
     manifest_path = cfg.META_DIR / "manifest_labels_v2.json"
     prev_stats: dict[str, dict] = {}
+    previous_ends = {}
     if manifest_path.exists() and args.years:
         try:
             prev = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if prev.get("version") == "v2":
+            if prev.get("version") == "v2" and prev.get("clean_fingerprint") == clean_fp:
                 prev_stats = dict(prev.get("stats", {}))
+                previous_ends = dict(prev.get("source_end_by_year", {}))
         except Exception:  # noqa: BLE001
             prev_stats = {}
     prev_stats.update({str(y): stats[y] for y in sorted(stats)})
 
     manifest = {
         "version": "v2",
+        "clean_fingerprint": clean_fp,
+        "source_end_by_year": previous_ends | {str(y): ends[y] for y in years},
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "definition": {
             "entry": "T+1 收盘，要求 T 日 stage ∈ {UP_START, UP_CONT} 且 trend_strength > 0 且 T+1 可买",

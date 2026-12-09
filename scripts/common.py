@@ -1,7 +1,7 @@
 """公共工具：只读连接、数据指纹、manifest、日志。
 
 硬约束：database/ 下三个库是 NTFS 硬链接，一律 file:...?mode=ro 打开；
-任何写操作都必须落到 data/ 或 logs/。
+产物和日志写入配置的数据根；现役统一落在 data/。
 """
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from typing import Any
 
 import pandas as pd
 
-ROOT = Path("G:/ai_proj/quantified_research")
+ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -42,10 +42,8 @@ def get_logger(name: str, log_file: str | None = None) -> logging.Logger:
 
 def ro_connect(db_key: str, timeout: float = 30.0) -> sqlite3.Connection:
     """只读连接。db_key ∈ {daily, finance, meta}。"""
-    path = cfg.DB_PATHS[db_key]
-    con = sqlite3.connect(f"file:{path.as_posix()}?mode=ro", uri=True, timeout=timeout)
-    con.execute("PRAGMA query_only = ON")
-    return con
+    from core.data.io import ro_connect as open_readonly
+    return open_readonly(db_key, timeout)
 
 
 def table_fingerprint(con: sqlite3.Connection, table: str, date_col: str | None) -> dict[str, Any]:

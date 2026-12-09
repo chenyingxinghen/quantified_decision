@@ -1,0 +1,31 @@
+{
+  "layer": "features_ij",
+  "family": "IJ",
+  "new_columns": [
+    "up_ratio_20",
+    "ret20_over_vol20",
+    "body20",
+    "vol_ratio_20_60",
+    "turn_ratio_5_20",
+    "turn_z60",
+    "amt_ratio_5_20",
+    "limitup_cnt60",
+    "amp_expand",
+    "upper20",
+    "lower20"
+  ],
+  "reused_columns": [
+    "r2_20",
+    "dist_high20",
+    "slope20",
+    "resid_vol20",
+    "beta_ind_60"
+  ],
+  "years": [
+    "2025",
+    "2026"
+  ],
+  "scale_invariant": true,
+  "scale_invariant_max_rel": 8.76e-15,
+  "written_at": "2026-12-09T01:00:44"
+}

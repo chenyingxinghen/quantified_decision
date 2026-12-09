@@ -1,0 +1,126 @@
+{
+  "layer": "clean",
+  "generated_at": "2026-12-09 00:57:32",
+  "fingerprint_sha256": "62a87ae9e5ffe66b",
+  "fingerprint_comparable": true,
+  "fingerprint_note": "指纹一致 (62a87ae9e5ffe66b)",
+  "total_rows": 2422665,
+  "years": [
+    {
+      "year": "2025",
+      "rows": 1251474,
+      "codes": 5212,
+      "dates": 243,
+      "suspended": 3340,
+      "st": 39573,
+      "new": 5058,
+      "delisted_after": 0,
+      "one_word": 2678,
+      "limit_up": 18719,
+      "limit_down": 7890,
+      "outlier": 123,
+      "tradable": 1240438,
+      "limit_gap": 993,
+      "limit_rebuilt": 0,
+      "ind_hit": 1248875,
+      "fin_hit": 1250310,
+      "elapsed_s": 36.4,
+      "file": "daily_2025.parquet",
+      "size_mb": 137.25
+    },
+    {
+      "year": "2026",
+      "rows": 1171191,
+      "codes": 5249,
+      "dates": 225,
+      "suspended": 2383,
+      "st": 44898,
+      "new": 4750,
+      "delisted_after": 0,
+      "one_word": 2187,
+      "limit_up": 18814,
+      "limit_down": 7004,
+      "outlier": 100,
+      "tradable": 1161902,
+      "limit_gap": 387748,
+      "limit_rebuilt": 0,
+      "ind_hit": 1168940,
+      "fin_hit": 1171012,
+      "elapsed_s": 23.2,
+      "file": "daily_2026.parquet",
+      "size_mb": 131.79
+    }
+  ],
+  "freshness": {
+    "daily.daily_data": {
+      "max_date": "2026-12-08",
+      "is_stale": false
+    },
+    "daily.adjust_factor": {
+      "max_date": "2026-12-02",
+      "is_stale": false
+    },
+    "daily.index_daily": {
+      "max_date": "2026-12-08",
+      "is_stale": false
+    },
+    "daily.price_limit_history": {
+      "max_date": "2026-08-18",
+      "is_stale": true
+    },
+    "finance.profit_ability": {
+      "max_date": "2026-11-13",
+      "is_stale": false
+    },
+    "finance.growth_ability": {
+      "max_date": "2026-11-13",
+      "is_stale": false
+    },
+    "finance.balance_ability": {
+      "max_date": "2026-11-13",
+      "is_stale": false
+    },
+    "finance.dupont": {
+      "max_date": "2026-11-13",
+      "is_stale": false
+    },
+    "finance.performance_forecast": {
+      "max_date": "2026-08-14",
+      "is_stale": true
+    },
+    "meta.stock_basic": {
+      "max_date": "2026-12-07 18:34:10",
+      "is_stale": false
+    },
+    "meta.stock_industry": {
+      "max_date": "2026-09-28",
+      "is_stale": true
+    },
+    "meta.market_sentiment": {
+      "max_date": "2026-12-08",
+      "is_stale": false
+    },
+    "meta.market_macro_daily": {
+      "max_date": "2026-08-24",
+      "is_stale": true
+    },
+    "meta.macro_money_supply": {
+      "max_date": "2026-11",
+      "is_stale": true
+    }
+  },
+  "rules": {
+    "keep_all_rows_with_flags": true,
+    "filter_at": "sample_layer via is_tradable",
+    "nav": "cumprod(1+pctChg/100), suspended=0 return, scale-invariant required",
+    "asof": [
+      "finance:pub_date",
+      "stock_industry:update_date",
+      "price_limit_history:(date,board,is_st)"
+    ],
+    "new_listing_days": 60,
+    "outlier_pct": 21.0,
+    "limit_tol": 0.35
+  },
+  "checks": "all passed (no look-ahead, nav>0, flag consistency)"
+}

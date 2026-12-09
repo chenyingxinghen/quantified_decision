@@ -34,7 +34,7 @@ env/
 *~
 
 # 派生数据（全部可重建，不进版本控制）
-data/
+/data/
 !data/README.md
 
 # Data files
@@ -58,8 +58,11 @@ Thumbs.db
 .kiro/steerin/requirements.md
 
 
-# 模型
-models/
+# 模型产物（代码目录 core/models、scripts/models 不忽略）
+/model_checkpoints/
+*.pt
+*.pth
+*.onnx
 backtest_result/*
 !backtest_result/README.md
 
@@ -75,3 +78,14 @@ database/*
 training_iterations/*diagnose_output/
 diagnose_output/*
 training_iterations/*
+
+# 模型产物（权重/norm/manifest），不进 git
+artifacts/
+
+# OOS 隔离派生数据（可重建，约 3GB）；只保留评估结果与元数据
+/oos/*
+!/oos/_meta/
+!/oos/eval/
+/oos/eval/*
+!/oos/eval/*.json
+!/oos/eval/*.png

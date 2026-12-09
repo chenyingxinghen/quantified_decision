@@ -1,0 +1,80 @@
+{
+  "spec": {
+    "window": [
+      "2025-01-01",
+      "2026-12-08"
+    ],
+    "reps": 1000,
+    "cost": 0.0021,
+    "top_k": 5,
+    "decision_score_source": "production Top50 prob (MLFS_DEBUG_RANK)"
+  },
+  "rank_gbdt_causal_s7": {
+    "days": 466,
+    "n_top5": 2330,
+    "pool_net": -0.0025941905441631396,
+    "top5_net": 0.008171430619751735,
+    "excess_vs_pool": 0.010765621163914874,
+    "avg_hold": 7.7278969957081545,
+    "null_mean": -0.0025506286967098123,
+    "p_random": 0.0
+  },
+  "rank_gbdt_causal_s27": {
+    "days": 466,
+    "n_top5": 2330,
+    "pool_net": -0.0025941905441631396,
+    "top5_net": 0.0023743131668778395,
+    "excess_vs_pool": 0.004968503711040979,
+    "avg_hold": 7.269527896995708,
+    "null_mean": -0.0025506286967098123,
+    "p_random": 0.021
+  },
+  "T147_nam_top50": {
+    "days": 359,
+    "n_top5": 1795,
+    "pool_net": -0.0025941905441631396,
+    "top5_net": 0.007427850484197061,
+    "excess_vs_pool": 0.0100220410283602,
+    "avg_hold": 6.546518105849582,
+    "null_mean": -0.0025506286967098123,
+    "p_random": 0.0
+  },
+  "rank_gbdt_causal_s7_on_common_days": {
+    "days": 359,
+    "n_top5": 1795,
+    "pool_net": 0.00033187526669438633,
+    "top5_net": 0.012133419311703813,
+    "excess_vs_pool": 0.011801544045009427,
+    "avg_hold": 7.962116991643454,
+    "null_mean": 0.00028122532298944863,
+    "p_random": 0.0
+  },
+  "paired_T147_nam_top50_minus_rank_gbdt_causal_s7": {
+    "days": 359,
+    "mean_diff": -0.004705568827506751,
+    "ci95": [
+      -0.012878490448903402,
+      0.003372904337486075
+    ],
+    "win_share": 0.4568245125348189
+  },
+  "rank_gbdt_causal_s27_on_common_days": {
+    "days": 359,
+    "n_top5": 1795,
+    "pool_net": 0.00033187526669438633,
+    "top5_net": 0.005231785234836387,
+    "excess_vs_pool": 0.0048999099681420015,
+    "avg_hold": 7.377158774373259,
+    "null_mean": 0.00028122532298944863,
+    "p_random": 0.034
+  },
+  "paired_T147_nam_top50_minus_rank_gbdt_causal_s27": {
+    "days": 359,
+    "mean_diff": 0.002196065249360675,
+    "ci95": [
+      -0.00566515717381197,
+      0.008847060849544125
+    ],
+    "win_share": 0.520891364902507
+  }
+}

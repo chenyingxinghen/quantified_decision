@@ -1,6 +1,6 @@
 """A′ 族特征：残差动量（剥离市场与行业 beta 后的动量）。
 
-为什么需要这一族（外部证据，见 docs/项目设计/01_外部证据调研与根基修订依据.md）
+为什么需要这一族（外部证据，见 docs/archive/2026-12-05/工作日志/01_外部证据调研与根基修订依据.md）
 -----------------------------------------------------------------------------------
 BigQuant（2015–2025 全 A，5487 只含退市）独立发现：价格动量最优参数 IC 均值 −0.032、
 ICIR −0.244（显著反转），**但剥离市场/行业 Beta 后残差动量 ICIR 反转为 +0.15**，
@@ -40,7 +40,7 @@ import numpy as np
 import pandas as pd
 import pyarrow.parquet as pq
 
-ROOT = Path("G:/ai_proj/quantified_research")
+ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -119,9 +119,10 @@ def compute(df: pd.DataFrame) -> pd.DataFrame:
 
     # ---- step2 行业 beta（同一样本，行业切换不再错配）----
     m_e = _roll_mean(e1_est, code, win, minp)
-    m_ri = _roll_mean(df["ri_est"], code, win, minp)
-    m_eri = _roll_mean(e1_est * df["ri_est"], code, win, minp)
-    m_ri2 = _roll_mean(df["ri_est"] ** 2, code, win, minp)
+    ri_est = df["ri_est"].where(e1_est.notna())
+    m_ri = _roll_mean(ri_est, code, win, minp)
+    m_eri = _roll_mean(e1_est * ri_est, code, win, minp)
+    m_ri2 = _roll_mean(ri_est ** 2, code, win, minp)
     cov_i = m_eri - m_e * m_ri
     var_i = m_ri2 - m_ri ** 2
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -231,9 +232,9 @@ def main():
         raw = raw.copy()
         # 停牌日 pctChg 可能记 0（旧年份）或 NaN（新年份），统一成「连续序列记 0 +
         # 估计序列屏蔽」：ret 用于残差累计与净值连续，ret_est 只用于 beta/波动估计。
-        raw["ret"] = raw["pctChg"].fillna(0.0) / 100.0
         raw["susp"] = (raw["is_suspended"].fillna(0).astype(bool) |
                        raw["pctChg"].isna()).to_numpy()
+        raw["ret"] = raw["pctChg"].mask(raw["susp"], 0.0) / 100.0
         raw["rm"] = raw["date"].map(mkt).fillna(0.0)
         key = pd.MultiIndex.from_arrays([raw["date"], raw["industry_name"]])
         raw["ri"] = ind_stack.reindex(key).to_numpy()

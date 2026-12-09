@@ -1,0 +1,18 @@
+{
+  "family": "K",
+  "features": [
+    "ts_pos_250",
+    "ts_pos_120",
+    "ts_pos_chg_60",
+    "ts_pos_turn_250",
+    "ts_pos_vol_250",
+    "ts_pos_range_250"
+  ],
+  "years": [
+    "2025",
+    "2026"
+  ],
+  "scale_invariant": true,
+  "scale_invariant_max_rel": 8.88e-16,
+  "written_at": "2026-12-09T01:06:23"
+}

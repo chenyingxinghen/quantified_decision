@@ -1,0 +1,26 @@
+{
+  "family": "B",
+  "stats": [
+    {
+      "year": "2025",
+      "rows": 1251474,
+      "columns": 54,
+      "coverage": {
+        "trend_age": 0.9973,
+        "age_since_local_low": 0.996
+      },
+      "elapsed_s": 40.7
+    },
+    {
+      "year": "2026",
+      "rows": 1171191,
+      "columns": 54,
+      "coverage": {
+        "trend_age": 0.998,
+        "age_since_local_low": 0.996
+      },
+      "elapsed_s": 34.4
+    }
+  ],
+  "scale_invariant_max_rel": 0.0
+}

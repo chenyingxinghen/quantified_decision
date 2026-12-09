@@ -22,7 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path("G:/ai_proj/quantified_research")
+ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
@@ -77,7 +77,7 @@ def daily_block(df: pd.DataFrame) -> pd.DataFrame:
 def main() -> int:
     print("=" * 70)
     print("新标签体系 v2 独立验证")
-    lab = pd.read_parquet(cfg.LABELS_V2_DIR / f"labels_{YEAR}.parquet")
+    lab = pd.read_parquet(cfg.LABELS_DIR / f"labels_{YEAR}.parquet")
     need = ["code", "date", "stage_label", "trend_strength", "can_enter",
             "entry_date", "exit_date", "hold_days", "event_return", "event_return_resid",
             "mkt_ret_hold", "block_ret_hold", "daily_resid_sum_abs", "path_eff",
@@ -164,7 +164,7 @@ def main() -> int:
     sx = fin[fin["exit_reason"] == "STAGE_EXIT"].copy()
     stage_maps = []
     for yy in (YEAR, YEAR + 1):
-        p = cfg.LABELS_V2_DIR / f"labels_{yy}.parquet"
+        p = cfg.LABELS_DIR / f"labels_{yy}.parquet"
         if p.exists():
             stage_maps.append(pd.read_parquet(p, columns=["code", "date", "stage_label"])
                               .rename(columns={"date": "exit_date", "stage_label": "exit_stage"}))

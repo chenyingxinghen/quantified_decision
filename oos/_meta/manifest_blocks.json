@@ -1,0 +1,27 @@
+{
+  "years": [
+    "2023",
+    "2024",
+    "2025",
+    "2026"
+  ],
+  "corr_threshold": 0.25,
+  "lookback": 60,
+  "linkage": "complete",
+  "max_share": 0.25,
+  "demean_market": true,
+  "n_industries": 85,
+  "n_dates": 952,
+  "n_block_rows": 15808,
+  "n_effective_dates": 189,
+  "blocks_median": 25.0,
+  "blocks_min": 19,
+  "blocks_max": 34,
+  "max_block_industries_median": 9.0,
+  "max_block_share_median": 0.10714285714285714,
+  "within_corr_median": 0.5090854830891429,
+  "adjacent_label_same_rate_median": 0.7529411764705882,
+  "note": "complete linkage, 市场残差相关, 阈值 0.25, 单块上限 25%；归属下一交易日生效；个股按行政行业继承块",
+  "elapsed_s": 4.6,
+  "written_at": "2026-12-09T00:57:55"
+}

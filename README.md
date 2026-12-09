@@ -3,6 +3,8 @@
 量化研究分支：数据地基 + 四模型架构（market / industry / rank / stage）。
 [设计规格](docs/design/)与[工作日志](docs/work_log/)分别维护。[历史归档](docs/archive/2026-12-05/)和工作日志保留原文：其中的旧路径、命令及实测结果只作历史证据，不可直接执行，也不代表本轮验证通过。
 
+> `scripts/exp/` 是旧路径副本，已整体归档至 `docs/archive/2026-12-09/scripts/exp/`；现役探索实验统一在 `scripts/experiments/`。历史日志里的 `scripts/exp/` 按归档位置理解；日志 65/67 中的同名入口属于原项目 `quantified_decision`。
+
 > 下列目录与命令以本工作树为准。只有归档可独立恢复、管线与阶段 B 门禁通过、独立复核通过后，才切换现役树；在此之前原树保持不变。
 
 ## 目录结构

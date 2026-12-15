@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib
 import json
 import os
 import subprocess
@@ -18,15 +17,15 @@ from core.data.calendar import development_label_end, trading_calendar
 from core.data.industry import OTHER, UNCLASSIFIED, load_industry_map
 from core.data.io import ro_connect
 from core.data.panels import STAGE_REUSED_COLS, load_industry_panel, load_market_panel, rank_events, rank_pool_columns
+from core.features import industry_panel as industry, market_panel as market
 from core.features.forward import forward_returns
 from core.features.rolling import min_periods, nav_from_pctchg, rolling_beta
 from core.features.scaling import check_scale_invariance
 from core.features.timeseries import STAGE_TS_FEATURES, stage_ts_features
+from core.labels import events_v2 as legacy
 from core.labels.energy import monotonicity_check
 from core.labels.market import market_playability
 from scripts.models.common import DEV_YEARS, date_masks
-from scripts.panels import build_industry_panel as industry
-from scripts.panels import build_market_panel as market
 
 
 def fingerprints(fp: dict) -> dict:
@@ -139,12 +138,11 @@ def suspension() -> dict:
                            "is_suspended": [False, True, False]})
     np.testing.assert_allclose(nav_from_pctchg(sample), [1.01, 1.01, 1.0302])
     assert [min_periods(w) for w in (20, 60, 120, 250)] == [16, 48, 96, 200]
-    legacy = importlib.import_module("scripts.pipeline.32_build_labels_v2")
     rng = np.random.default_rng(7)
     g = pd.DataFrame({"pctChg": np.nan, "mkt_ret_ew": rng.normal(0, .02, 60),
                       "block_ret": rng.normal(0, .02, 60), "is_new": False, "is_outlier": False,
                       "is_suspended": True})
-    estimates = legacy._rolling_beta_joint(g)
+    estimates = legacy.rolling_beta_joint(g)
     fitted_on_suspensions = any(np.isfinite(b[-1]) for b in estimates)
     nav = 1 + np.arange(45) * .01
     quotes = pd.DataFrame({"date": pd.bdate_range("2023-01-02", periods=len(nav)), "code": "A",
@@ -200,19 +198,19 @@ def causality() -> dict:
     compare("stage_cache", a[a["date"].str.startswith("2023")], stored, ["date", "code"], STAGE_TS_FEATURES)
     m = pd.read_parquet(cfg.CLEAN_DIR / "market_daily.parquet", columns=market.SRC_COLS,
                         filters=[("date", "<=", end)]).sort_values("date")
-    prem = market._limitup_premium(list(DEV_YEARS))
+    prem = market.limitup_premium(list(DEV_YEARS))
     # 个股层聚合列（分化度/宽度/集中度）逐日截面计算，无跨日滚动；这里按日期对齐传入，
     # 滚动列的因果性由截断 m 的对照验证（因子层的无前视见 tests/test_factors.py）。
-    xs = market._cross_section(list(DEV_YEARS))
+    xs = market.cross_section(list(DEV_YEARS))
     a = market.market_features(m, prem, xs)
     compare("market", a[a["date"] <= cut],
             market.market_features(m[m["date"] <= cut], prem.loc[:cut], xs[xs["date"] <= cut]),
             ["date"], market.MARKET_FEATURES + ["is_macro_stale"])
     compare("market_cache", a, load_market_panel(end), ["date"], market.MARKET_FEATURES)
     mapping = load_industry_map()
-    d = pd.concat([industry._aggregate_year(year, mapping)[0] for year in DEV_YEARS], ignore_index=True)
-    a = industry._rolling_features(d)
-    compare("industry", a[a["date"] <= cut], industry._rolling_features(d[d["date"] <= cut]),
+    d = pd.concat([industry.aggregate_year(year, mapping)[0] for year in DEV_YEARS], ignore_index=True)
+    a = industry.rolling_features(d)
+    compare("industry", a[a["date"] <= cut], industry.rolling_features(d[d["date"] <= cut]),
             ["date", "industry"], industry.INDUSTRY_FEATURES)
     compare("industry_cache", a, load_industry_panel(end), ["date", "industry"], industry.INDUSTRY_FEATURES)
     proc = subprocess.run([sys.executable, "tests/test_causality.py"], cwd=cfg.ROOT,
@@ -266,7 +264,6 @@ def event_timing() -> dict:
     fwd = forward_returns(fixture, (1,)).set_index(["date", "code"])["fwd1"]
     np.testing.assert_allclose(fwd.loc[(days[0], "A")], .02)
     assert pd.isna(fwd.loc[(days[0], "B")])
-    legacy = importlib.import_module("scripts.pipeline.32_build_labels_v2")
     n = 70
     dates = np.arange(n)
     nav = 1.0 + dates * .01
@@ -283,7 +280,7 @@ def event_timing() -> dict:
             stage[4] = legacy.STAGE_CODE["UP_LATE"]
         ma[7] = 2
         daily = np.linspace(0, .01, n)
-        event = legacy._event_for_signal(0, nav, ma, excess, sell, stage, daily, daily, daily,
+        event = legacy.event_for_signal(0, nav, ma, excess, sell, stage, daily, daily, daily,
                                          1.0, 0.0, dates)
         assert (event["entry_date"], event["exit_date"], event["exit_reason"]) == (1, 5, reason)
         np.testing.assert_allclose(event["mkt_ret_hold"], np.prod(1 + daily[2:6]) - 1)
@@ -309,7 +306,6 @@ def event_timing() -> dict:
 
 
 def beta() -> dict:
-    legacy = importlib.import_module("scripts.pipeline.32_build_labels_v2")
     rng = np.random.default_rng(27)
     m, e = rng.normal(0, .01, (2, 60))
     y = 1.2 * m + .7 * e
@@ -320,10 +316,10 @@ def beta() -> dict:
     def slope(a):
         return (a[matched] @ y[matched]) / (a[matched] @ a[matched])
     expected = [slope(m) - slope(e), slope(e)]
-    actual = [b[-1] for b in legacy._rolling_beta_joint(g)]
+    actual = [b[-1] for b in legacy.rolling_beta_joint(g)]
     np.testing.assert_allclose(actual, expected, atol=1e-12, rtol=0)
     g.loc[20, "block_ret"] = np.nan
-    assert all(np.isnan(b[-1]) for b in legacy._rolling_beta_joint(g))
+    assert all(np.isnan(b[-1]) for b in legacy.rolling_beta_joint(g))
     x = pd.Series(m)
     target = (2 * x).mask(~matched)
     np.testing.assert_allclose(rolling_beta(target, x, min_obs=40).iloc[-1], 2)
@@ -358,14 +354,13 @@ def purge() -> dict:
         assert end_pos - cut_pos == lb.OBS_MAX
         for name in ("train", "val", "oos"):
             assert not masks[name][cut_pos + 1:end_pos + 1].any()
-    legacy = importlib.import_module("scripts.pipeline.32_build_labels_v2")
     pos = np.arange(160)
     nav = np.where(pos < 140, 1 + pos * .004, 1.56 - (pos - 140) * .02)
     prices = pd.DataFrame({"nav": nav, "close": nav, "high": nav * 1.005,
                            "low": nav * .995, "preclose": np.r_[nav[0], nav[:-1]]})
     split_end = 120
     kept = split_end - lb.OBS_MAX + 1
-    pre, full = legacy._zigzag_stages(prices.iloc[:split_end]), legacy._zigzag_stages(prices)
+    pre, full = legacy.zigzag_stages(prices.iloc[:split_end]), legacy.zigzag_stages(prices)
     changed = int(np.count_nonzero(pre[:kept] != full[:kept]))
     source_ends = json.loads((cfg.META_DIR / "manifest_labels_v2.json").read_text(encoding="utf-8")).get(
         "source_end_by_year", {})
@@ -397,7 +392,7 @@ def purge() -> dict:
         outputs = []
         for _, stock in raw.sort_values("date").groupby("code"):
             if np.array_equal(stock["date"].to_numpy(), calendar):
-                outputs.append(stock[["date", "code"]].assign(recomputed=legacy._zigzag_stages(stock)))
+                outputs.append(stock[["date", "code"]].assign(recomputed=legacy.zigzag_stages(stock)))
         pairs = sample.merge(pd.concat(outputs, ignore_index=True), on=["date", "code"], how="inner") if outputs else sample.iloc[:0]
         replay[split] = {"compared": len(pairs), "disagreed": int((pairs["stage_label"] != pairs["recomputed"]).sum()) if len(pairs) else 0}
     return {"ok": changed > 0 and not (bad_ends or boundary_violations)

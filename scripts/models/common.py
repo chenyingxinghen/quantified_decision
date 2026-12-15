@@ -75,10 +75,9 @@ def stage_b_inputs() -> dict:
 
 def stage_b_code_hash() -> str:
     files = [p for directory in ("config", "core", "scripts/models", "scripts/panels")
-             for p in (cfg.ROOT / directory).rglob("*.py")]
-    files.extend(cfg.ROOT / name for name in ("scripts/common.py", "tests/test_causality.py"))
-    files.extend(p for p in (cfg.ROOT / "scripts" / "pipeline").glob("*.py")
-                 if any(tag in p.name for tag in ("build_", "align_clean", "exec_order_diag", "add_reused_cs")))
+             for p in (cfg.ROOT / directory).rglob("*.py") if "archive" not in p.relative_to(cfg.ROOT).parts]
+    files.append(cfg.ROOT / "tests" / "test_causality.py")
+    files.extend((cfg.ROOT / "scripts" / "pipeline").glob("*.py"))
     fingerprint = hashlib.sha256()
     for path in sorted(files):
         fingerprint.update(path.relative_to(cfg.ROOT).as_posix().encode("utf-8"))

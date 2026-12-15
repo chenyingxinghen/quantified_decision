@@ -1,6 +1,6 @@
 """A 路：用 labels_causal 的 energy 目标重训 rank_gbdt（与生产模型完全隔离）。
 
-与 `scripts/models/train_rank_gbdt.py` 的差别**只有面板来源和产物名**：
+与历史归档的 `train_rank_gbdt.py` 相比：
 - 事件池 = labels_causal（因果入场 + R1/R2/TRAIL 出场），不是旧前视池；
 - 目标 = 因果标签的 energy_raw = (event_return_resid / hold_days) · path_eff；
 - 模型名 = rank_gbdt_causal，绝不覆盖生产 rank_gbdt。

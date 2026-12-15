@@ -267,6 +267,8 @@ class BasicRiskFilterTests(unittest.TestCase):
         strategy.norm_stats = None
         strategy.model = RecordingModel()
         strategy.ensemble_models = [strategy.model]
+        strategy.ensemble_vote = False
+        strategy.vote_fill = True
         strategy.risk_penalty_lambda = 0.0
         strategy.risk_penalty_feature = 'max_drawdown_20'
         strategy._get_model_feature_names = lambda: ['factor']
@@ -567,6 +569,7 @@ class ArtifactAndCacheTests(unittest.TestCase):
             self.assertEqual(trainer.factors_cache_dir, os.path.abspath(requested))
             trainer.batch_update_factor_cache.assert_called_once_with(
                 stocks_data=stock_data, n_jobs=1, target_features=None, verbose=False,
+                pre_scanned_codes={'000001'},
             )
 
 

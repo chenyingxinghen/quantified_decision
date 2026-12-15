@@ -337,6 +337,8 @@ class MLFactorBacktestStrategy(BaseStrategy):
         # 1. 获取所有股票列表。风险资格与已有持仓必须在模型打分后处理，
         # 否则会改变横截面排名，导致其他股票的模型输入随持仓/过滤参数漂移。
         all_codes = list(market_data.keys())
+        # 实盘用轻量最新行做风险过滤；回测 data_handler 无该接口，回退 get_bar。
+        get_latest_bar = getattr(market_data, 'get_latest_bar', None) or market_data.get_bar
 
         # 筛选逻辑：
         # 1. 回测场景：criteria 为 None，完全使用 sc 配置
@@ -542,7 +544,7 @@ class MLFactorBacktestStrategy(BaseStrategy):
             # 仅在完整横截面完成归一化和预测后执行 PIT 风险资格判断。
             if self.risk_min_price is not None or self.risk_exclude_st:
                 if not self._passes_basic_risk_filter(
-                    market_data.get_bar(code),
+                    get_latest_bar(code),
                     min_price=self.risk_min_price,
                     exclude_st=self.risk_exclude_st,
                 ):
@@ -582,10 +584,13 @@ class MLFactorBacktestStrategy(BaseStrategy):
         # 用于验证"不同模型是否真的产生不同选股"。默认关闭，零开销。
         _dbg = os.environ.get('MLFS_DEBUG_RANK')
         if _dbg:
+            # 诊断钩子：默认 Top10 保持历史行为；MLFS_DEBUG_TOPN 可扩大采样，
+            # 用于跨项目同尺评估时覆盖更多评价池日期，不改变打分/撮合。
+            _dbg_n = max(1, int(os.environ.get('MLFS_DEBUG_TOPN', '10')))
             with open(_dbg, 'a', encoding='utf-8') as _fh:
-                _top = [(c['code'], round(float(c['prob']), 6)) for c in candidates[:10]]
+                _top = [(c['code'], round(float(c['prob']), 6)) for c in candidates[:_dbg_n]]
                 _fh.write(f"{current_date}\tn_pred={len(stock_codes_with_data)}"
-                          f"\tn_cand={len(candidates)}\tslots={available_slots}\ttop10={_top}\n")
+                          f"\tn_cand={len(candidates)}\tslots={available_slots}\ttopn={_dbg_n}\ttop={_top}\n")
 
         # 风控层 2：入场前波动率上限。按打分顺序逐个体检，被剔除的高波动股
         # 不占用仓位（由下一名顺延），因此需要遍历全部候选而非前 N 名。
@@ -698,8 +703,11 @@ class MLFactorBacktestStrategy(BaseStrategy):
         """极速信息映射逻辑，复用预缓存信息"""
         info_map = {}
         
+        # 实盘的 LiveMarketData 有轻量 get_latest_bar；回测的 data_handler 只有
+        # get_bar，按接口能力回退，避免改动回测数据契约。
+        get_bar = getattr(market_data, 'get_latest_bar', None) or market_data.get_bar
         for code in market_data.keys():
-            bar = market_data.get_bar(code)
+            bar = get_bar(code)
             if bar is None: continue
             fin_hist = getattr(self, '_finance_history', {}).get(code)
             eps = ts = zcfzl = None
@@ -1129,6 +1137,7 @@ class MLFactorBacktestStrategy(BaseStrategy):
                 self._lookback_days = lookback_days
                 self._cache: Dict[str, pd.DataFrame] = {}
                 self._bar_cache: Dict[str, Optional[Dict]] = {}
+                self._latest_bar_cache: Dict[str, Optional[Dict]] = {}
                 self._codes: Optional[List[str]] = None
 
             def _load(self, code: str) -> Optional[pd.DataFrame]:
@@ -1171,6 +1180,43 @@ class MLFactorBacktestStrategy(BaseStrategy):
                 bar = {c: row[c] for c in df.columns}
                 # is_st 已从数据库读取，无需覆盖
                 self._bar_cache[code] = bar
+                return bar
+
+            def get_latest_bar(self, code: str) -> Optional[Dict]:
+                """只取最新一行行情，供风险过滤/ST 判断使用。
+
+                全历史 ``_load`` 会给每只候选股缓存 334 个交易日 × 10 列，
+                实盘约 5200 只就是 130+ MB；而风险过滤只要 close/is_st。
+                最新一行的前复权因子恒为 1（见 compute_forward_adjust_factor），
+                因此这里的 close 与 _load 后最后一行的复权 close 一致。
+                """
+                if code in self._latest_bar_cache:
+                    return self._latest_bar_cache[code]
+                cols = ('date', 'open', 'high', 'low', 'close', 'preclose',
+                        'volume', 'amount', 'turnover_rate', 'is_st')
+                try:
+                    conn = sqlite3.connect(self._db_path)
+                    try:
+                        row = conn.execute(
+                            f'SELECT {", ".join(cols)} FROM daily_data '
+                            'WHERE code = ? AND date <= ? ORDER BY date DESC LIMIT 1',
+                            (code, as_of_date),
+                        ).fetchone()
+                    finally:
+                        conn.close()
+                except sqlite3.Error:
+                    self._latest_bar_cache[code] = None
+                    return None
+                if row is None:
+                    self._latest_bar_cache[code] = None
+                    return None
+                bar = dict(zip(cols, row))
+                # 与 apply_forward_adjust 的输出 dtype 对齐（最新行复权因子为 1，
+                # 但 _load 会把价格列转成 float32）；其余列保持 SQL 原样。
+                for col in ('open', 'high', 'low', 'close', 'preclose'):
+                    bar[col] = np.float32(bar[col])
+                bar['raw_close'] = bar['close']
+                self._latest_bar_cache[code] = bar
                 return bar
 
             def __getitem__(self, code: str) -> Optional[pd.DataFrame]:

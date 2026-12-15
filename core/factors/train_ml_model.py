@@ -589,6 +589,28 @@ class MLModelTrainer:
         # ── 1. 尝试从缓存加载 ──────────────────────────────────────────────
         cached_factors = None
         if os.path.exists(cache_file):
+            # 快路径：缓存日期已覆盖且模型列齐全时，只读所需列，避免把 348 列
+            # × 2700 行的历史面板整个反序列化后再原样返回。
+            try:
+                import pyarrow.parquet as pq
+                pf = pq.ParquetFile(cache_file)
+                schema_names = set(pf.schema.names)
+                tf = target_features or []
+                missing_feats = [f for f in tf if f not in schema_names]
+                if not missing_feats and 'date' in schema_names and 'date' in data.columns:
+                    dates_cached = pq.read_table(cache_file, columns=['date']).column('date').to_pylist()
+                    if dates_cached:
+                        first_cached = str(dates_cached[0])[:10]
+                        last_cached = str(dates_cached[-1])[:10]
+                        first_data = str(data['date'].min())[:10]
+                        last_data = str(data['date'].max())[:10]
+                        if first_cached <= first_data and last_cached >= last_data:
+                            available = [f for f in tf if f in schema_names]
+                            if 'date' not in available:
+                                available.append('date')
+                            return pq.read_table(cache_file, columns=available).to_pandas()
+            except Exception:
+                pass  # 快路径失败走原逻辑，不让元数据探测改变既有行为
             try:
                 cached_factors = pd.read_parquet(cache_file)
                 if 'date' in cached_factors.columns and not pd.api.types.is_string_dtype(cached_factors['date']):
@@ -743,7 +765,8 @@ class MLModelTrainer:
                                  target_features: Optional[List[str]] = None,
                                  n_jobs: int = None,  # 默认使用配置值
                                  verbose: bool = False,
-                                 force: bool = False):
+                                 force: bool = False,
+                                 pre_scanned_codes: Optional[set] = None):
         """
         并行批量更新因子的持久化缓存到最新行情日期。
         
@@ -759,39 +782,49 @@ class MLModelTrainer:
         
         # 1. 快速去重与预扫描
         all_codes = list(stocks_data.keys())
-        
-        # 2. 增量跳过：并行扫描磁盘缓存状态（I/O 密集，用线程池加速）
-        from concurrent.futures import ThreadPoolExecutor
-        to_update = {}
-        skipped = 0
-        
-        print(f"\n[因子缓存同步] 正在并行扫描磁盘缓存状态 ({len(all_codes)} 只)...")
-        scan_args = []
-        for code in all_codes:
-            data = stocks_data[code]
-            if data.empty:
-                continue
-            if force:
-                to_update[code] = data
-                continue
-            cache_file = os.path.join(self.factors_cache_dir, f'{code}_factors.parquet')
-            data_first_date = str(data['date'].min())[:10]
-            data_last_date = str(data['date'].max())[:10]
-            scan_args.append((code, data_first_date, data_last_date, cache_file, target_features))
 
-        # 用线程池并行扫描（I/O 密集型，线程足够）
-        if scan_args:
-            scan_workers = min(32, len(scan_args))
-            with ThreadPoolExecutor(max_workers=scan_workers) as scan_executor:
-                for code, needs_update in scan_executor.map(_scan_cache_file, scan_args):
-                    if needs_update:
-                        to_update[code] = stocks_data[code]
-                    else:
-                        skipped += 1
+        if pre_scanned_codes is not None and not force:
+            # 调用方（实盘信号前的缓存刷新）已用 date+schema 扫过一遍，
+            # 不要为同一批文件再做 5473 次 parquet 元数据读取。
+            to_update = {
+                code: data for code, data in stocks_data.items()
+                if code in pre_scanned_codes and not data.empty
+            }
+            skipped = len(all_codes) - len(to_update)
+            print(f"\n[因子缓存同步] 复用预扫描结果: 待更新 {len(to_update)} 只，跳过 {skipped} 只")
+        else:
+            # 2. 增量跳过：并行扫描磁盘缓存状态（I/O 密集，用线程池加速）
+            from concurrent.futures import ThreadPoolExecutor
+            to_update = {}
+            skipped = 0
+
+            print(f"\n[因子缓存同步] 正在并行扫描磁盘缓存状态 ({len(all_codes)} 只)...")
+            scan_args = []
+            for code in all_codes:
+                data = stocks_data[code]
+                if data.empty:
+                    continue
+                if force:
+                    to_update[code] = data
+                    continue
+                cache_file = os.path.join(self.factors_cache_dir, f'{code}_factors.parquet')
+                data_first_date = str(data['date'].min())[:10]
+                data_last_date = str(data['date'].max())[:10]
+                scan_args.append((code, data_first_date, data_last_date, cache_file, target_features))
+
+            # 用线程池并行扫描（I/O 密集型，线程足够）
+            if scan_args:
+                scan_workers = min(32, len(scan_args))
+                with ThreadPoolExecutor(max_workers=scan_workers) as scan_executor:
+                    for code, needs_update in scan_executor.map(_scan_cache_file, scan_args):
+                        if needs_update:
+                            to_update[code] = stocks_data[code]
+                        else:
+                            skipped += 1
 
         if skipped > 0:
             print(f"  已跳过 {skipped} 只已同步的股票缓存")
-            
+
         if not to_update:
             print(f"[OK] 缓存已是最新，无需更新。")
             return

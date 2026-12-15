@@ -475,43 +475,23 @@ class NoDuplicateSellTests(unittest.TestCase):
         self.assertFalse(result['verified'])
         self.assertEqual(result['reason'], 'query_failed')
 
-    def test_verify_callback_upgrades_unknown_to_success(self):
-        """未读到回执但 UI 查到委托 → 按成功处理，且绝不重发。"""
+    def test_unknown_stays_unknown_until_window_end_reconcile(self):
+        """下单当刻不再查 GUI，未确认回执一律先落 UNKNOWN，且绝不重发。"""
         action = Mock(return_value={"status": "unknown", "message": "unknown_no_confirmation"})
-        verify = Mock(return_value={
-            'verified': True, 'entrust_no': '6366811516', 'status': '已报',
-        })
-        report = self._run_retry(action, verify_callback=verify)
-        self.assertEqual(action.call_count, 1)
-        self.assertEqual(report["op_status"], self.ec.OperationStatus.SUCCESS)
-        self.assertTrue(report["verified_by_ui"])
-        self.assertEqual(report["raw"]["entrust_no"], '6366811516')
-
-    def test_verify_callback_no_match_keeps_unknown(self):
-        action = Mock(return_value={"status": "unknown", "message": "unknown_no_confirmation"})
-        verify = Mock(return_value={'verified': False, 'reason': 'no_matching_entrust'})
-        report = self._run_retry(action, verify_callback=verify)
+        report = self._run_retry(action)
         self.assertEqual(action.call_count, 1)
         self.assertEqual(report["op_status"], self.ec.OperationStatus.UNKNOWN)
+        self.assertTrue(report["needs_manual_check"])
 
-    def test_verify_callback_exception_keeps_unknown(self):
-        action = Mock(return_value={"status": "unknown", "message": "unknown_no_confirmation"})
-        verify = Mock(side_effect=RuntimeError('查询失败'))
-        report = self._run_retry(action, verify_callback=verify)
-        self.assertEqual(action.call_count, 1)
-        self.assertEqual(report["op_status"], self.ec.OperationStatus.UNKNOWN)
-
-    def test_exception_path_also_uses_ui_verify(self):
-        """读弹窗抛异常（11-12 现场）也要走 UI 核验，而不是直接交人工。"""
+    def test_exception_path_waits_for_window_end_reconcile(self):
+        """读弹窗抛异常（11-12 现场）也要等窗口结束后统一核验。"""
         action = Mock(side_effect=RuntimeError("Could not find 'Dialog'"))
-        verify = Mock(return_value={'verified': True, 'entrust_no': '6366811516'})
-        report = self._run_retry(action, verify_callback=verify)
+        report = self._run_retry(action)
         self.assertEqual(action.call_count, 1)
-        self.assertEqual(report["op_status"], self.ec.OperationStatus.SUCCESS)
-        self.assertTrue(report["verified_by_ui"])
+        self.assertEqual(report["op_status"], self.ec.OperationStatus.UNKNOWN)
 
-    def test_execution_controller_wires_ui_verify_for_sells(self):
-        """_do_sell_robust 必须把 UI 核验回调传进重试器。"""
+    def test_sell_unknown_is_not_verified_at_submit_time(self):
+        """卖出未取得回执时只落 UNKNOWN；UI 核验推迟到窗口结束。"""
         self.trader.verify_entrust = Mock(return_value={
             'verified': True, 'entrust_no': '6366811516', 'status': '已报',
         })
@@ -521,10 +501,59 @@ class NoDuplicateSellTests(unittest.TestCase):
             ok, status = self.controller._do_sell_robust(
                 '300303', ref_price=10.5, is_st=False, avail_amount=4400
             )
-        self.assertTrue(ok)
-        self.assertEqual(status, self.ec.OperationStatus.SUCCESS)
-        self.trader.verify_entrust.assert_called_once()
+        self.assertFalse(ok)
+        self.assertEqual(status, self.ec.OperationStatus.UNKNOWN)
+        self.trader.verify_entrust.assert_not_called()
         self.assertEqual(self.trader.sell.call_count, 1)
+
+    def test_reconcile_unknown_updates_tracking_without_resending(self):
+        """窗口结束后核验到当日委托：UNKNOWN→SUCCESS，卖出清理持仓，不重发。"""
+        status = self.ec.OperationStatus
+        self.controller.tracking_data = {
+            'current_day': '2026-12-14',
+            'pending_buys': [],
+            'processed_today': {
+                '300303': status.UNKNOWN.value,
+                'sell_301268': status.UNKNOWN.value,
+                '688221': status.SUCCESS.value,
+            },
+            'positions': {'301268': {'entry_price': 10.0}, '688221': {'entry_price': 20.0}},
+        }
+
+        def verify(code, side, amount=None):
+            if code == '300303' and side == 'buy':
+                return {'verified': True, 'entrust_no': '6366811516', 'source': 'ui_today_trades'}
+            if code == '301268' and side == 'sell':
+                return {'verified': True, 'entrust_no': '6366778055', 'source': 'ui_today_trades'}
+            return {'verified': False, 'reason': 'no_matching_entrust'}
+
+        self.trader.verify_entrust = Mock(side_effect=verify)
+        confirmed = self.controller.reconcile_unknown_orders()
+        self.assertEqual(confirmed, 2)
+        processed = self.controller.tracking_data['processed_today']
+        self.assertEqual(processed['300303'], status.SUCCESS.value)
+        self.assertEqual(processed['sell_301268'], status.SUCCESS.value)
+        self.assertEqual(processed['688221'], status.SUCCESS.value)
+        self.assertNotIn('301268', self.controller.tracking_data['positions'])
+        self.assertIn('688221', self.controller.tracking_data['positions'])
+        self.trader.buy.assert_not_called()
+        self.trader.sell.assert_not_called()
+        self.controller._save_tracking.assert_called_once()
+
+    def test_reconcile_unknown_keeps_unknown_when_ui_finds_nothing(self):
+        status = self.ec.OperationStatus
+        self.controller.tracking_data = {
+            'current_day': '2026-12-14',
+            'pending_buys': [],
+            'processed_today': {'300303': status.UNKNOWN.value},
+            'positions': {},
+        }
+        self.trader.verify_entrust = Mock(return_value={
+            'verified': False, 'reason': 'no_matching_entrust',
+        })
+        self.assertEqual(self.controller.reconcile_unknown_orders(), 0)
+        self.assertEqual(self.controller.tracking_data['processed_today']['300303'], status.UNKNOWN.value)
+        self.controller._save_tracking.assert_not_called()
 
 
 if __name__ == '__main__':

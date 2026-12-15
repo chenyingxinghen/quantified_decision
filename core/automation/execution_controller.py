@@ -27,7 +27,6 @@ import time
 import json
 import logging
 import sqlite3
-import contextlib
 from bisect import bisect_left
 from functools import lru_cache
 import numpy as np
@@ -80,29 +79,31 @@ class DataFreshnessError(RuntimeError):
 
 
 @lru_cache(maxsize=1)
-def _load_trade_calendar(db_path=None):
-    """从本地 index_daily 读交易日历（不再依赖 akshare 包内 calendar.json）。
+def _load_trade_calendar(calendar_path=None):
+    """从独立静态日历文件读交易日，与行情库解耦。
 
-    2026-12-02 改动：akshare 依赖被移除。index_daily 由每日 ETL 同步
-    （update_daily_data.py 第三步），覆盖 2005 年至今、5321 个交易日，
-    且由 REQUIRED_INDEX_CODES 四大指数交叉校验，比第三方日历更贴合本地数据口径。
+    2026-12-09 改动：12-02 曾把日历源改成 index_daily 的 DISTINCT date，
+    但该"日历"只延伸到最后一根本地 K 线；早上 08:00 时今日数据尚未入库，
+    `today <= days[-1]` 的前置检查必然失败。改读 generate_trade_calendar.py
+    生成的静态文件：历史日期来自 baostock 权威日历，未来年份按 weekday 外推，
+    休市日的行情校验仍由 check_market_data_freshness 兜底。
 
-    仍保留 fail-closed：表缺失/为空/读失败一律禁止自动买入。
-    缓存 key 含 db_path，便于测试注入临时库。
+    fail-closed：文件缺失/为空/格式错误一律禁止自动买入。
+    缓存 key 含 calendar_path，便于测试注入临时文件。
     """
-    path = Path(db_path or DATABASE_PATH).resolve()
+    path = Path(calendar_path or Path(SYSTEM_DATA_DIR) / 'trade_calendar.json').resolve()
     if not path.exists():
         raise DataFreshnessError(f'无法读取本地交易日历，禁止自动买入: 文件不存在 {path}')
     try:
-        with contextlib.closing(sqlite3.connect(
-                f'file:{path.as_posix()}?mode=ro', uri=True, timeout=10.0)) as conn:
-            values = [r[0] for r in conn.execute(
-                'SELECT DISTINCT date FROM index_daily WHERE date IS NOT NULL ORDER BY date')]
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        values = payload['dates'] if isinstance(payload, dict) else payload
+        if not isinstance(values, (list, tuple)):
+            raise ValueError('dates 字段不是列表')
         days = tuple(sorted({str(v)[:10] for v in values}))
         if not days:
             raise DataFreshnessError('本地交易日历为空，禁止自动买入')
         return days
-    except sqlite3.Error as e:
+    except (OSError, ValueError, TypeError, KeyError) as e:
         raise DataFreshnessError(f'无法读取本地交易日历，禁止自动买入: {e}') from e
 
 
@@ -509,8 +510,8 @@ class ExecutionController:
         logger.info(f"持仓同步运行完毕，实盘持仓 {len(real_positions)} 只: {real_codes}")
         return real_positions
 
-    def _verify_entrust_by_ui(self, code: str, side: str, amount: int) -> Optional[Dict]:
-        """回执未确认时通过客户端 UI 查询当日委托（只读，绝不重发委托）。"""
+    def _verify_entrust_by_ui(self, code: str, side: str, amount: Optional[int] = None) -> Optional[Dict]:
+        """交易窗口结束后通过客户端 UI 只读核验当日委托/成交，绝不重发委托。"""
         verifier = getattr(self.trader, 'verify_entrust', None)
         if not verifier:
             return None
@@ -520,8 +521,49 @@ class ExecutionController:
             logger.error(f"  {code} UI 委托核验异常: {e}")
             return None
 
+    def reconcile_unknown_orders(self) -> int:
+        """窗口结束后核验当日 UNKNOWN 委托并回写 tracking（只读核验，不重发）。
+
+        下单当刻只落 UNKNOWN；本方法在买/卖窗口结束后扫描 ``processed_today``
+        里的 UNKNOWN，用 ``verify_entrust`` 查当日成交（硬证据）和当日委托。
+        查到匹配记录才改判 SUCCESS：买入保留/补建持仓元数据（成本价由
+        ``update_entry_prices_from_positions`` 同步），卖出确认后清理本地持仓。
+        查不到仍保持 UNKNOWN，当日不会自动重发。返回本次确认条数。
+        """
+        processed = self.tracking_data.get('processed_today', {})
+        unknown_keys = [key for key, status in processed.items()
+                        if status == OperationStatus.UNKNOWN.value]
+        if not unknown_keys:
+            logger.info("UNKNOWN 委托核验: 今日无待确认记录。")
+            return 0
+
+        confirmed = 0
+        for key in unknown_keys:
+            is_sell = key.startswith('sell_')
+            code = key[5:] if is_sell else key
+            side = 'sell' if is_sell else 'buy'
+            verified = self._verify_entrust_by_ui(code, side)
+            if not verified or not verified.get('verified'):
+                logger.warning(
+                    f"  [UNKNOWN 未确认] {code} {side}: {verified or '无返回'}，保持 UNKNOWN，禁止重发。"
+                )
+                continue
+            processed[key] = OperationStatus.SUCCESS.value
+            if is_sell:
+                self.tracking_data['positions'].pop(code, None)
+            confirmed += 1
+            logger.warning(
+                f"  [UNKNOWN 已确认] {code} {side} 委托号 {verified.get('entrust_no', '-')} "
+                f"来源 {verified.get('source', '-')}，状态更新为 SUCCESS。"
+            )
+
+        if confirmed:
+            self._save_tracking()
+            logger.info(f"UNKNOWN 委托核验完成: 确认 {confirmed}/{len(unknown_keys)} 条。")
+        return confirmed
+
     def _execute_with_retry(self, action_func, max_retries=3, retry_delay=2,
-                            price_adjust_callback=None, verify_callback=None) -> Dict:
+                            price_adjust_callback=None) -> Dict:
         """执行下单并解释回执。
 
         实盘铁律：**只有明确拿到委托回执才算成功；任何「结果未确认」都绝不重发**。
@@ -537,34 +579,11 @@ class ExecutionController:
         其余一律返回 UNKNOWN，由调用方写 tracking 并交人工核对今日委托。
 
         price_adjust_callback: (min_price, max_price) -> bool，遇到涨跌限制时调用。
-        verify_callback: () -> dict|None，回执未确认时通过客户端 UI 查询当日委托核验；
-                         查到匹配委托（{"verified": True, ...}）才按成功处理，绝不重发。
+
+        未取得明确回执时统一落 UNKNOWN；当日委托/成交核验改由交易窗口结束后的
+        ``reconcile_unknown_orders`` 只读执行，避免下单当刻 GUI 查询拖慢/误判。
         """
         last_res = {"status": "error", "msg": "execution_not_started"}
-
-        def try_ui_verify():
-            """只读核验：查到已提交委托就按成功处理，查不到仍保持未确认。"""
-            if not verify_callback:
-                return None
-            try:
-                verified = verify_callback()
-            except Exception as e:
-                logger.error(f"UI 委托核验异常: {e}")
-                return None
-            if verified and verified.get('verified'):
-                entrust_no = verified.get('entrust_no', '-')
-                logger.warning(
-                    f"未读到委托回执，但 UI 当日委托查询确认已提交 "
-                    f"(委托号 {entrust_no}, 状态 {verified.get('status', '-')})，按成功处理。"
-                )
-                return {
-                    "op_status": OperationStatus.SUCCESS,
-                    "raw": {"entrust_no": entrust_no, "message": "verified_by_ui",
-                            "detail": verified},
-                    "verified_by_ui": True,
-                }
-            logger.error(f"UI 当日委托查询未找到匹配委托: {verified}")
-            return None
 
         for i in range(max_retries):
             try:
@@ -577,11 +596,8 @@ class ExecutionController:
                             "raw": {"status": "error", "msg": err_msg}}
                 logger.error(
                     f"下单过程抛异常，委托结果未确认，**禁止自动重发**: {e}"
-                    f"{'；尝试通过客户端 UI 查询当日委托核验' if verify_callback else ''}。"
+                    "；窗口结束后统一核验当日委托/成交。"
                 )
-                ui_verified = try_ui_verify()
-                if ui_verified:
-                    return ui_verified
                 return {"op_status": OperationStatus.UNKNOWN,
                         "raw": {"status": "unknown", "message": err_msg},
                         "needs_manual_check": True}
@@ -634,13 +650,10 @@ class ExecutionController:
 
             # 其它一切（伪 success / unknown / 超时 / 未响应 / 弹窗异常）：结果未确认
             logger.error(
-                f"未取得明确委托回执，委托结果未确认，**禁止自动重发**"
-                f"{'；尝试通过客户端 UI 查询当日委托核验' if verify_callback else ''}。"
+                "未取得明确委托回执，委托结果未确认，**禁止自动重发**"
+                "；窗口结束后统一核验当日委托/成交。"
                 f"原始响应: {res}"
             )
-            ui_verified = try_ui_verify()
-            if ui_verified:
-                return ui_verified
             return {"op_status": OperationStatus.UNKNOWN, "raw": res,
                     "needs_manual_check": True}
 
@@ -827,7 +840,6 @@ class ExecutionController:
             res_report = self._execute_with_retry(
                 do_buy,
                 price_adjust_callback=on_buy_price_limit_error,
-                verify_callback=lambda: self._verify_entrust_by_ui(code, 'buy', volume),
             )
 
             if res_report["op_status"] == OperationStatus.SUCCESS:
@@ -1071,7 +1083,6 @@ class ExecutionController:
         res_report = self._execute_with_retry(
             attempt_sell,
             price_adjust_callback=on_price_limit_error,
-            verify_callback=lambda: self._verify_entrust_by_ui(code, 'sell', avail_amount),
         )
         
         if res_report["op_status"] == OperationStatus.SUCCESS:

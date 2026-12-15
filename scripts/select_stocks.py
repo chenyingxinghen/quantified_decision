@@ -218,6 +218,19 @@ def get_all_stock_codes(db_path: str) -> List[str]:
     codes = [row[0] for row in cursor.fetchall()]
     conn.close()
     return codes
+
+
+def get_latest_trading_date(db_path: str) -> Optional[str]:
+    """读取不超过今天的最近行情日，用于实盘因子面板的日期裁剪。"""
+    try:
+        with contextlib.closing(sqlite3.connect(
+                f'file:{Path(db_path).resolve().as_posix()}?mode=ro', uri=True, timeout=5.0)) as conn:
+            return conn.execute(
+                'SELECT MAX(date) FROM daily_data WHERE date <= ?',
+                (datetime.now().strftime('%Y-%m-%d'),),
+            ).fetchone()[0]
+    except sqlite3.Error:
+        return None
 def get_stock_info_map(db_path: str) -> Dict[str, Dict]:
     """
     获取股票基本信息:
@@ -337,30 +350,52 @@ def _update_factor_cache_incremental(db_path: str, codes: List[str], cache_dir: 
         start_date = (datetime.fromisoformat(latest) - timedelta(days=lookback_days)).strftime('%Y-%m-%d')
         require_index_bars(conn, start_date, latest)
 
+    effective_cache_dir = os.path.abspath(cache_dir) if cache_dir else DEFAULT_CACHE_DIR
+
+    # 扫描先行：每日更新任务已经写过共享缓存，信号侧再做一遍全量加载只为
+    # 确认“已是最新”是纯浪费。先只读 parquet 的 date 列 + schema，
+    # 全部命中就直接返回，不再触发情绪指标计算、500 天行情加载和多进程重算。
+    from concurrent.futures import ThreadPoolExecutor
+    from core.factors.train_ml_model import _scan_cache_file
+    scan_args = [
+        (code, start_date, latest,
+         os.path.join(effective_cache_dir, f'{code}_factors.parquet'), target_features)
+        for code in codes
+    ]
+    if scan_args:
+        with ThreadPoolExecutor(max_workers=min(32, len(scan_args))) as scan_executor:
+            need_codes = {
+                code for code, needs_update in scan_executor.map(_scan_cache_file, scan_args)
+                if needs_update
+            }
+    else:
+        need_codes = set()
+    if not need_codes:
+        print(f"   [因子同步] {len(codes)} 只股票的缓存日期与列均已覆盖 {latest}，跳过重复加载。")
+        return
+
     # 0. 先更新市场情绪因子（全局性指标，只需计算一次）
     print("   [市场情绪] 正在检查并更新全市场情绪指标...")
     sentiment_calc = MarketSentimentCalculator(db_path)
     sentiment_calc.check_and_update()
-    
+
     trainer = MLModelTrainer(db_path=db_path)
-    # 使用传入的 cache_dir，若未指定则回退到默认目录
-    effective_cache_dir = os.path.abspath(cache_dir) if cache_dir else DEFAULT_CACHE_DIR
     trainer.factors_cache_dir = effective_cache_dir
     os.makedirs(effective_cache_dir, exist_ok=True)
 
-    print(f"   [因子同步] 正在为 {len(codes)} 只股票从数据库加载行情 (缓存: {effective_cache_dir}) ...")
-    stocks_data = trainer.load_training_data(codes, start_date, latest)
-    
+    print(f"   [因子同步] 正在为 {len(need_codes)} 只待更新股票从数据库加载行情 (缓存: {effective_cache_dir}) ...")
+    stocks_data = trainer.load_training_data(sorted(need_codes), start_date, latest)
+
     if not stocks_data:
         print("   ✗ 未获取到有效行情数据，同步跳过")
         return
 
-    # 直接调用统一的批量更新方法
     trainer.batch_update_factor_cache(
         stocks_data=stocks_data,
         n_jobs=workers,
         target_features=target_features,
-        verbose=False
+        verbose=False,
+        pre_scanned_codes=need_codes,
     )
 # ============================================================================
 # 主流程
@@ -522,6 +557,9 @@ def select_stocks(
     if apply_filter and include_st is not None:
         effective_risk_exclude_st = not include_st
 
+    # 实盘面板只读目标日，避免把 5473 个 parquet 的全历史读进内存。
+    # 日期取不到时退回 None（策略按原样全量预加载），不阻断选股。
+    live_data_date = get_latest_trading_date(DATABASE_PATH)
     strategy = MLFactorBacktestStrategy(
         model_path=model_path,
         min_confidence=min_confidence,
@@ -530,6 +568,8 @@ def select_stocks(
         ensemble_model_paths=ensemble_model_paths,
         risk_min_price=effective_risk_min_price,
         risk_exclude_st=effective_risk_exclude_st,
+        preload_start=live_data_date,
+        preload_end=live_data_date,
     )
     try:
         strategy.initialize()

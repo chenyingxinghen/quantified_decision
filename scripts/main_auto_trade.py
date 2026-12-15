@@ -33,6 +33,7 @@ from core.automation.execution_controller import (
 from config.automation_config import (
     AUTO_MIN_CONFIDENCE, AUTO_TOP_N, MAX_POSITIONS_AUTO,
     BUY_WINDOW_START, BUY_WINDOW_END, SELL_WINDOW_START, SELL_WINDOW_END,
+    SIGNAL_PRIMARY_TIME, SIGNAL_FALLBACK_TIME,
     DRY_RUN
 )
 from config.baostock_config import SYSTEM_DATA_DIR, DATABASE_PATH
@@ -199,6 +200,10 @@ def get_latest_signals() -> List[Dict]:
             cache_dir=cache_dir,
             norm_stats_path=AUTO_NORM_STATS_PATH,
             ensemble_model_paths=list(AUTO_ENSEMBLE_MODEL_PATHS),
+            # 实盘只需要 data_date 当日的因子行。不裁窗口会把 5473 个 parquet 的
+            # 全历史 × 325 列读成约 18 GB 常驻矩阵，而真正用到的只有 1 行/股。
+            preload_start=data_date,
+            preload_end=data_date,
         )
         strategy.initialize()
 
@@ -249,6 +254,33 @@ def get_latest_signals() -> List[Dict]:
     except Exception as e:
         logger.error(f"获取信号失败: {e}", exc_info=True)
         return []
+
+
+def recover_signals_on_startup(controller) -> List[Dict]:
+    """启动时补跑当日信号生成，仅限 08:00:00–09:30:00。
+
+    APScheduler 不会补跑进程启动前已经错过的 08:00 任务，所以窗口内启动且
+    没有当日存档时要补跑一次；窗口外启动（盘前过早、盘中过晚、收盘后）一律
+    不检查存档也不生成信号，避免用未就绪或已过期的数据打分。
+    08:45 还有一次定时兜底，两处都靠当日存档去重。
+    """
+    now = datetime.now()
+    now_str = now.strftime('%H:%M:%S')
+    if not ('08:00:00' <= now_str <= '09:30:00'):
+        logger.info("启动时间 %s 不在 08:00-09:30 信号补跑窗口内，跳过启动信号检查。", now_str)
+        return []
+
+    signals = load_signals_from_file()
+    if signals:
+        return signals
+
+    logger.info(
+        "检测到今日尚未生成信号且当前为 %s（08:00-09:30 窗口内），正在手动触发同步与信号生成...",
+        now_str,
+    )
+    controller.sync_positions(cleanup=False)
+    return get_latest_signals()
+
 
 def keep_display_awake():
     """
@@ -355,25 +387,24 @@ def main_loop():
 
     logger.info("-" * 60)
 
-    # 启动时恢复或获取今日信号 (当日系统重启保护)
-    signals = load_signals_from_file()
-    if not signals:
-        # 如果还没存档且已经过了早上 9 点，说明可能错过了定时任务，手动触发一次
-        now = datetime.now()
-        # 注意：这里判断 9:00 之后，但 15:00 之前（交易时间内）
-        if now.hour >= 9 and now.hour < 15:
-            logger.info("检测到今日尚未生成信号且已过 09:00，正在手动触发同步与信号生成...")
-            controller.sync_positions(cleanup=False)
-            signals = get_latest_signals()
-        else:
-            logger.info("当前未到 09:00 或已收盘，等待定时任务自动生成。")
-    
-    controller.set_buy_signals(signals or [])
+    # 启动时恢复或补跑今日信号（覆盖 08:00 任务已错过且尚未收盘的场景）。
+    # 窗口外启动不会读存档，此时不要主动清空控制器：08:00 的定时任务会用
+    # 当日存档重新装载买入列表（见 job_get_signals）。
+    signals = recover_signals_on_startup(controller)
+    if signals:
+        controller.set_buy_signals(signals)
 
     scheduler = BlockingScheduler()
 
     def job_get_signals():
-        """定时任务：收盘后或盘前获取最新信号"""
+        """定时任务：盘前获取最新信号；已有当日存档则恢复买入列表，不重复打分。"""
+        archived = load_signals_from_file()
+        if archived:
+            # 进程可能在窗口外启动（当时不读存档），控制器里还是空列表。
+            # 存档已存在时只恢复，不重新打分，避免改变已确认的当日信号。
+            controller.set_buy_signals(archived)
+            logger.info("今日信号已存在，恢复买入列表并跳过重复获取。")
+            return
         logger.info("=== 获取今日选股信号 ===")
         sigs = get_latest_signals()
         controller.set_buy_signals(sigs)
@@ -400,9 +431,18 @@ def main_loop():
         logger.info("=== 修正入场价（成本价同步）===")
         controller.update_entry_prices_from_positions()
 
+    def job_reconcile_unknown():
+        """买卖窗口结束后，只读核验 UNKNOWN 委托并回写 tracking，不重发。"""
+        if datetime.now().weekday() >= 5: return
+        logger.info("=== 核验 UNKNOWN 委托 ===")
+        controller.reconcile_unknown_orders()
+
     # 配置任务调度
-    # 1. 每天上午 8:00 重新获取一次今日选股信号
-    scheduler.add_job(job_get_signals, CronTrigger(day_of_week='mon-fri', hour=8, minute=00))
+    # 1. 每天上午 08:00 获取今日选股信号；08:45 兜底（启动晚于 08:00 或日线未就绪）
+    primary_h, primary_m, _ = map(int, SIGNAL_PRIMARY_TIME.split(':'))
+    fallback_h, fallback_m, _ = map(int, SIGNAL_FALLBACK_TIME.split(':'))
+    scheduler.add_job(job_get_signals, CronTrigger(day_of_week='mon-fri', hour=primary_h, minute=primary_m))
+    scheduler.add_job(job_get_signals, CronTrigger(day_of_week='mon-fri', hour=fallback_h, minute=fallback_m))
 
     # 2. 从 BUY_WINDOW_START 到 BUY_WINDOW_END 期间，每隔一两分钟尝试买入
     start_buy_h, start_buy_m, _ = map(int, BUY_WINDOW_START.split(':'))
@@ -412,6 +452,15 @@ def main_loop():
 
     # 2b. 买入窗口结束后 1 分钟，用实盘成本价修正 entry_price
     scheduler.add_job(job_update_entry_prices, CronTrigger(day_of_week='mon-fri', hour=end_buy_h, minute=end_buy_m + 1))
+
+    # 2c. 买/卖窗口结束后 2 分钟，统一核验下单当刻落下的 UNKNOWN 委托。
+    # 只查当日成交/委托并回写 tracking，绝不重发委托。
+    buy_reconcile_at = datetime.strptime(BUY_WINDOW_END, '%H:%M:%S') + timedelta(minutes=2)
+    sell_reconcile_at = datetime.strptime(SELL_WINDOW_END, '%H:%M:%S') + timedelta(minutes=2)
+    scheduler.add_job(job_reconcile_unknown, CronTrigger(
+        day_of_week='mon-fri', hour=buy_reconcile_at.hour, minute=buy_reconcile_at.minute))
+    scheduler.add_job(job_reconcile_unknown, CronTrigger(
+        day_of_week='mon-fri', hour=sell_reconcile_at.hour, minute=sell_reconcile_at.minute))
 
     # 3. 从 SELL_WINDOW_START 到 SELL_WINDOW_END 期间，执行尾盘卖出
     start_sell_h, start_sell_m, _ = map(int, SELL_WINDOW_START.split(':'))

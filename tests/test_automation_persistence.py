@@ -273,20 +273,36 @@ class AutomationPersistenceTests(unittest.TestCase):
                 self.execution.required_daily_data_date(now)
 
     def test_missing_or_malformed_offline_calendar_fails_closed(self):
-        self.calendar_loader.cache_clear()
-        self.addCleanup(self.calendar_loader.cache_clear)
-        # 日历源改为本地 index_daily：数据库不存在 / 表为空均须 fail-closed。
-        # setUp 把 _load_trade_calendar patch 成固定元组，这里临时还原真实实现。
-        real_module = load_module(PROJECT_ROOT / 'core' / 'automation' / 'execution_controller.py')
-        real_loader = real_module._load_trade_calendar
-        real_loader.cache_clear()
-        with self.assertRaisesRegex(real_module.DataFreshnessError, '无法读取本地交易日历'):
-            real_loader(str(self.root / 'nonexistent.db'))
-        empty_db = self.root / 'empty_calendar.db'
-        with contextlib.closing(sqlite3.connect(empty_db)) as conn:
-            conn.execute('CREATE TABLE index_daily(code TEXT, date TEXT)')
-        with self.assertRaisesRegex(real_module.DataFreshnessError, '本地交易日历为空'):
-            real_loader(str(empty_db))
+        # 日历源为独立静态文件：缺失 / 空数组 / 非 JSON 均须 fail-closed。
+        # self.calendar_loader 是 setUp patch 之前保存的真实函数引用。
+        with self.assertRaisesRegex(self.execution.DataFreshnessError, '无法读取本地交易日历'):
+            self.calendar_loader(str(self.root / 'nonexistent_calendar.json'))
+        empty_file = self.root / 'empty_calendar.json'
+        empty_file.write_text('[]', encoding='utf-8')
+        with self.assertRaisesRegex(self.execution.DataFreshnessError, '本地交易日历为空'):
+            self.calendar_loader(str(empty_file))
+        bad_file = self.root / 'bad_calendar.json'
+        bad_file.write_text('not json', encoding='utf-8')
+        with self.assertRaisesRegex(self.execution.DataFreshnessError, '无法读取本地交易日历'):
+            self.calendar_loader(str(bad_file))
+
+    def test_static_calendar_covers_future_and_loader_reads_dict_format(self):
+        # 回归 2026-12-09 事故：日历必须含今天且有未来覆盖，
+        # 否则早上 08:00 的 today <= days[-1] 检查必然失败。
+        calendar_file = self.root / 'trade_calendar.json'
+        calendar_file.write_text(json.dumps({
+            'exact_through': '2026-12-08',
+            'dates': ['2026-12-07', '2026-12-08', '2026-12-09'],
+        }), encoding='utf-8')
+        self.assertEqual(
+            self.calendar_loader(str(calendar_file)),
+            ('2026-12-07', '2026-12-08', '2026-12-09'))
+
+        production = PROJECT_ROOT / 'database' / 'system_data' / 'trade_calendar.json'
+        days = self.calendar_loader(str(production))
+        today = datetime.now().strftime('%Y-%m-%d')
+        self.assertIn(today, days)
+        self.assertGreater(days[-1], today)
 
     def test_complete_daily_and_index_data_passes(self):
         self.assertEqual(self.execution.check_market_data_freshness(self.db_path, self.today), self.required)
@@ -568,10 +584,133 @@ class AutomationPersistenceTests(unittest.TestCase):
                    if isinstance(node, ast.FunctionDef) and node.name == 'job_get_signals')
         controller = Mock()
         module = types.ModuleType('signal_refresh_test')
-        module.__dict__.update(logger=Mock(), controller=controller, get_latest_signals=Mock(return_value=[]))
+        module.__dict__.update(
+            logger=Mock(),
+            controller=controller,
+            load_signals_from_file=Mock(return_value=None),
+            get_latest_signals=Mock(return_value=[]),
+        )
         exec(compile(ast.Module(body=[job], type_ignores=[]), 'main_auto_trade.py', 'exec'), module.__dict__)
         module.job_get_signals()
         controller.set_buy_signals.assert_called_once_with([])
+
+    def test_scheduled_signal_refresh_restores_archived_signals_without_rescoring(self):
+        """窗口外启动不读存档；08:00 任务须把已有存档装回控制器。"""
+        tree = ast.parse((PROJECT_ROOT / 'scripts' / 'main_auto_trade.py').read_text(encoding='utf-8'))
+        job = next(node for node in ast.walk(tree)
+                   if isinstance(node, ast.FunctionDef) and node.name == 'job_get_signals')
+        controller = Mock()
+        module = types.ModuleType('signal_archive_restore_test')
+        module.__dict__.update(
+            logger=Mock(),
+            controller=controller,
+            load_signals_from_file=Mock(return_value=[self.signal]),
+            get_latest_signals=Mock(return_value=[]),
+        )
+        exec(compile(ast.Module(body=[job], type_ignores=[]), 'main_auto_trade.py', 'exec'), module.__dict__)
+        module.job_get_signals()
+        controller.set_buy_signals.assert_called_once_with([self.signal])
+        module.get_latest_signals.assert_not_called()
+
+    def test_startup_recovers_signals_before_open_when_0800_job_was_missed(self):
+        """08:28 启动这类场景必须补跑，不能等到第二天 08:00。"""
+        late_start = type('FrozenDateTime', (datetime,), {
+            'now': classmethod(lambda cls, tz=None: datetime(2026, 11, 2, 8, 28, 13)),
+        })
+        controller = Mock()
+        with patch.object(self.app, 'datetime', late_start), \
+                patch.object(self.app, 'load_signals_from_file', return_value=None), \
+                patch.object(self.app, 'get_latest_signals', return_value=[self.signal]) as get_signals:
+            signals = self.app.recover_signals_on_startup(controller)
+
+        self.assertEqual(signals, [self.signal])
+        controller.sync_positions.assert_called_once_with(cleanup=False)
+        get_signals.assert_called_once_with()
+
+    def test_startup_skips_signal_recovery_after_close(self):
+        close_time = type('FrozenDateTime', (datetime,), {
+            'now': classmethod(lambda cls, tz=None: datetime(2026, 11, 2, 15, 1)),
+        })
+        controller = Mock()
+        with patch.object(self.app, 'datetime', close_time), \
+                patch.object(self.app, 'load_signals_from_file', return_value=None), \
+                patch.object(self.app, 'get_latest_signals', Mock()) as get_signals:
+            signals = self.app.recover_signals_on_startup(controller)
+
+        self.assertEqual(signals, [])
+        controller.sync_positions.assert_not_called()
+        get_signals.assert_not_called()
+
+    def test_startup_reuses_existing_signal_archive_without_rescoring(self):
+        in_window = type('FrozenDateTime', (datetime,), {
+            'now': classmethod(lambda cls, tz=None: datetime(2026, 11, 2, 8, 30)),
+        })
+        controller = Mock()
+        with patch.object(self.app, 'datetime', in_window), \
+                patch.object(self.app, 'load_signals_from_file', return_value=[self.signal]), \
+                patch.object(self.app, 'get_latest_signals', Mock()) as get_signals:
+            signals = self.app.recover_signals_on_startup(controller)
+
+        self.assertEqual(signals, [self.signal])
+        controller.sync_positions.assert_not_called()
+        get_signals.assert_not_called()
+
+    def test_startup_outside_recovery_window_does_not_check_or_score(self):
+        for hour, minute in ((7, 59), (9, 31), (12, 0)):
+            with self.subTest(hour=hour, minute=minute):
+                outside = type('FrozenDateTime', (datetime,), {
+                    'now': classmethod(lambda cls, tz=None: datetime(2026, 11, 2, hour, minute)),
+                })
+                controller = Mock()
+                with patch.object(self.app, 'datetime', outside), \
+                        patch.object(self.app, 'load_signals_from_file', Mock()) as load_archive, \
+                        patch.object(self.app, 'get_latest_signals', Mock()) as get_signals:
+                    signals = self.app.recover_signals_on_startup(controller)
+
+                self.assertEqual(signals, [])
+                load_archive.assert_not_called()
+                get_signals.assert_not_called()
+                controller.sync_positions.assert_not_called()
+
+    def test_main_loop_registers_0800_and_0845_signal_jobs(self):
+        cron_trigger = Mock(name='CronTrigger')
+        scheduler = Mock()
+
+        blocking_module = types.ModuleType('apscheduler.schedulers.blocking')
+        blocking_module.BlockingScheduler = Mock(return_value=scheduler)
+        schedulers_module = types.ModuleType('apscheduler.schedulers')
+        schedulers_module.blocking = blocking_module
+        apscheduler_module = types.ModuleType('apscheduler')
+        apscheduler_module.schedulers = schedulers_module
+        cron_module = types.ModuleType('apscheduler.triggers.cron')
+        cron_module.CronTrigger = cron_trigger
+
+        pre_open = type('FrozenDateTime', (datetime,), {
+            'now': classmethod(lambda cls, tz=None: datetime(2026, 11, 2, 7, 30)),
+        })
+        trader = Mock()
+        trader.connect.return_value = True
+        controller = Mock()
+        with patch.dict(sys.modules, {
+            'apscheduler': apscheduler_module,
+            'apscheduler.schedulers': schedulers_module,
+            'apscheduler.schedulers.blocking': blocking_module,
+            'apscheduler.triggers.cron': cron_module,
+        }), \
+                patch.object(sys, 'platform', 'linux'), \
+                patch.object(self.app, 'AutoTrader', Mock(return_value=trader)), \
+                patch.object(self.app, 'ExecutionController', Mock(return_value=controller)), \
+                patch.object(self.app, 'datetime', pre_open), \
+                patch.object(self.app, 'load_signals_from_file', return_value=[self.signal]), \
+                patch.object(self.app, 'get_latest_signals', Mock()), \
+                patch.object(self.app, 'logger', Mock()):
+            self.app.main_loop()
+
+        triggers = [call.kwargs for call in cron_trigger.call_args_list]
+        self.assertIn({'day_of_week': 'mon-fri', 'hour': 8, 'minute': 0}, triggers)
+        self.assertIn({'day_of_week': 'mon-fri', 'hour': 8, 'minute': 45}, triggers)
+        self.assertIn({'day_of_week': 'mon-fri', 'hour': 9, 'minute': 32}, triggers)
+        self.assertIn({'day_of_week': 'mon-fri', 'hour': 14, 'minute': 59}, triggers)
 
     def test_tracking_serialization_failure_does_not_truncate_existing_file(self):
         self.controller._save_tracking()

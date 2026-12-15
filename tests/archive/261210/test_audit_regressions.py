@@ -19,9 +19,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+import scripts
+scripts.__path__.append(str(ROOT / 'scripts/pipeline/archive/261210'))
 
 from config import pipeline as cfg  # noqa: E402
 
@@ -120,7 +122,7 @@ def main() -> int:
     # ---------- 5/6. 评估池与 purge ----------
     import importlib.util
     spec = importlib.util.spec_from_file_location(
-        "ab29", ROOT / "scripts/pipeline/29_ablation_delta_k.py")
+        "ab29", ROOT / "scripts/pipeline/archive/261210/29_ablation_delta_k.py")
     m29 = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m29)
     lab = pd.read_parquet(cfg.LABELS_DIR / "labels_2024.parquet",

@@ -19,9 +19,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[3]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+import scripts
+scripts.__path__.append(str(ROOT / 'scripts/pipeline/archive/261210'))
 
 from config import pipeline as cfg  # noqa: E402
 from config import ablation as ab  # noqa: E402
@@ -58,8 +60,8 @@ def holm_bruteforce(pvals: dict[str, float], m: int) -> dict[str, float]:
 
 
 def main() -> int:
-    s = _load("s29b", "scripts/pipeline/29b_ablation_stats.py")
-    a29 = _load("a29", "scripts/pipeline/29_ablation_delta_k.py")
+    s = _load("s29b", "scripts/pipeline/archive/261210/29b_ablation_stats.py")
+    a29 = _load("a29", "scripts/pipeline/archive/261210/29_ablation_delta_k.py")
 
     # ---------- 1. Holm ----------
     pv = {"a": 0.001, "b": 0.004, "c": 0.02, "d": 0.03, "e": 0.2}

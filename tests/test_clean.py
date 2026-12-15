@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import pipeline as cfg  # noqa: E402
-from scripts import common  # noqa: E402
+from core.data import io as common  # noqa: E402
 
 PASS, FAIL = [], []
 

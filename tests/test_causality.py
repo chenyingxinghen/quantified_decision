@@ -18,7 +18,6 @@
 """
 from __future__ import annotations
 
-import importlib.util
 import sys
 from pathlib import Path
 
@@ -30,6 +29,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from config import pipeline as cfg  # noqa: E402
+from core.features import family_age as m17, family_context as m20, family_liquidity as m16
+from core.features import family_position as m23, family_residual as m12, family_trend as m05
 
 PASS = 0
 FAIL = 0
@@ -46,13 +47,6 @@ def check(name: str, cond: bool, detail: str = "") -> None:
     else:
         FAIL += 1
         print(f"FAIL {name} {detail}")
-
-
-def load_module(name: str, rel: str):
-    spec = importlib.util.spec_from_file_location(name, ROOT / rel)
-    m = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(m)
-    return m
 
 
 def read_clean(cols: list[str]) -> pd.DataFrame:
@@ -122,7 +116,6 @@ def prep_aprime(df: pd.DataFrame, m):
 
 def main() -> int:
     # ---------- A 族（05）----------
-    m05 = load_module("f05", "scripts/pipeline/05_build_features.py")
     d = read_clean(["code", "date", "nav"])
     codes = pick_codes(d)
     d = d[d["code"].isin(codes)].copy()
@@ -132,7 +125,6 @@ def main() -> int:
                                if c not in ("code", "date", "nav")])
 
     # ---------- A′ 族（12）----------
-    m12 = load_module("f12", "scripts/pipeline/12_build_features_a_prime.py")
     d = read_clean(["code", "date", "pctChg", "is_suspended", "industry_name"])
     d = d[d["code"].isin(codes)].copy()
     raw = prep_aprime(d, m12)
@@ -142,7 +134,6 @@ def main() -> int:
     compare("Aprime", full, trunc, m12.FEATS)
 
     # ---------- IJ（16）----------
-    m16 = load_module("f16", "scripts/pipeline/16_build_features_ij.py")
     d = read_clean(m16.SRC_COLS)
     d = d[d["code"].isin(codes)].copy()
     full = m16.compute_new_columns(d.copy())
@@ -151,7 +142,6 @@ def main() -> int:
     compare("IJ", full, trunc, [c for c in newcols if c in full.columns])
 
     # ---------- B（17）----------
-    m17 = load_module("f17", "scripts/pipeline/17_build_features_b.py")
     d = read_clean(m17.SRC)
     d = d[d["code"].isin(codes)].copy()
     full = m17.compute(d.copy())
@@ -159,7 +149,6 @@ def main() -> int:
     compare("B", full, trunc, ["trend_age", "age_since_local_low"])
 
     # ---------- C/D/E/F/G/H/L（20）----------
-    m20 = load_module("f20", "scripts/pipeline/20_build_features_rest.py")
     d = read_clean(m20.SRC)
     d = d[d["code"].isin(codes)].copy()
     breadth, upratio, ib, blk20 = prep_rest(d, m20)
@@ -168,7 +157,6 @@ def main() -> int:
     compare("Rest", full, trunc, m20.ALL_NEW)
 
     # ---------- K（23）----------
-    m23 = load_module("f23", "scripts/pipeline/23_build_features_k.py")
     d = read_clean(m23.SRC)
     d = d[d["code"].isin(codes)].copy()
     full = m23.compute(d.copy())

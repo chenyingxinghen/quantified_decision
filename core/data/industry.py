@@ -29,7 +29,17 @@ SCHEMES = {"broad": "broad_category", "coarse": "coarse_category"}
 def load_industry_map(path: Path = MAP_PATH, scheme: str | None = None) -> dict[str, str]:
     column = SCHEMES[scheme or cfg.INDUSTRY_SCHEME]
     with open(path, encoding="utf-8-sig", newline="") as f:
-        return {r["raw_industry"]: r[column] for r in csv.DictReader(f)}
+        out = {r["raw_industry"]: r[column] for r in csv.DictReader(f)}
+    # 2009–2012 证监会旧版行业名原 coarse 列为「其他」，补上的语义映射只作用于
+    # 这一批旧名，不改现行申万口径；industry_map.csv 文件本身保持不变（旧档案绑定）。
+    if column == "coarse_category":
+        from core.data.legacy_industry_map import map_legacy
+        for name, value in list(out.items()):
+            if value == OTHER:
+                legacy = map_legacy(name)
+                if legacy is not None:
+                    out[name] = legacy
+    return out
 
 
 def map_industry(raw: str | None, mapping: dict[str, str] | None = None,

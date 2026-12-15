@@ -34,7 +34,7 @@ def scale_threshold(close: np.ndarray, atr: np.ndarray, k: float) -> np.ndarray:
     k 未标定（<=0）时抛错——沿用单一 ATR 倍数会让 S/M/L 只是三个名字。
     """
     if k <= 0:
-        raise ValueError("k_k 未标定（<=0）；先跑 scripts/pipeline/33_calibrate_keypoint_scale.py")
+        raise ValueError("k_k 未标定（<=0）；先跑 scripts/pipeline/calibrate_keypoint.py")
     close = np.asarray(close, dtype=float)
     atr = np.asarray(atr, dtype=float)
     with np.errstate(invalid="ignore", divide="ignore"):
@@ -46,7 +46,7 @@ def scale_threshold(close: np.ndarray, atr: np.ndarray, k: float) -> np.ndarray:
 def zigzag_pivots(nav: np.ndarray, thr: np.ndarray) -> np.ndarray:
     """单尺度 zigzag，返回到端点的枢轴索引（含末端补点）。
 
-    逻辑与 `scripts/pipeline/32_build_labels_v2.py::_zigzag_stages` 同源，
+    逻辑与 `core.labels.events_v2.zigzag_stages` 同源，
     但阈值逐日可变为 θ_k，且只返回枢轴、不切阶段。
 
     返回 int32 数组，升序去重。末端未确认段补最后一个有效点，

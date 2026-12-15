@@ -36,6 +36,8 @@ env/
 # 派生数据（全部可重建，不进版本控制）
 /data/
 !data/README.md
+# 归档附带的旧面板快照，可重建，不进版本控制
+docs/archive/**/*.parquet
 
 # Data files
 data/*.db

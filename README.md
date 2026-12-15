@@ -1,106 +1,56 @@
 # quantified_research
 
-量化研究分支：数据地基 + 四模型架构（market / industry / rank / stage）。
-[设计规格](docs/design/)与[工作日志](docs/work_log/)分别维护。[历史归档](docs/archive/2026-12-05/)和工作日志保留原文：其中的旧路径、命令及实测结果只作历史证据，不可直接执行，也不代表本轮验证通过。
+本分支研究模型，不改变生产绑定。原始数据库只读；开发样本截止 2024-12-31。`oos/` 延续一次性报告隔离，不参与训练、选型或本轮复评。
 
-> `scripts/exp/` 是旧路径副本，已整体归档至 `docs/archive/2026-12-09/scripts/exp/`；现役探索实验统一在 `scripts/experiments/`。历史日志里的 `scripts/exp/` 按归档位置理解；日志 65/67 中的同名入口属于原项目 `quantified_decision`。
+## 现役结构
 
-> 下列目录与命令以本工作树为准。只有归档可独立恢复、管线与阶段 B 门禁通过、独立复核通过后，才切换现役树；在此之前原树保持不变。
+- `config/`：时间边界、模型配置、白名单和登记的诊断协议。
+- `core/data/`、`core/features/`、`core/labels/`：清洗、点时特征与标签，包括统一的年度 R1 样本。
+- `core/models/`、`core/eval/`：可复用模型、训练与评价。年度诊断固定持有尺在 `core/eval/fixed_holding.py`；旧事件尺、倾斜尺与账户回放仍可作诊断，不能替代年度主尺。
+- `scripts/pipeline/`、`scripts/panels/`：基础数据、标签和面板入口；`scripts/models/`、`scripts/experiments/`、`scripts/eval/`：训练、登记研究和只读验分。现役入口不从归档导入。
+- 当前模型迭代见[四目标交互收益路线](docs/当前工作计划/四目标交互收益路线.md)：复用市场、行业、阶段、个股四路预测，只训练融合读出并按开发账户扣费净收益调参，不改生产绑定。
+- 新检验的[点时基本面增量](docs/当前工作日志/基本面增量_I结果.md)未过预登记门，已关闭该输入臂；C 的 R10＋MLP 仍是开发研究参照，不作生产晋级。
+- 当前模型优化按[双 alpha 收益路线](docs/当前工作计划/双alpha收益路线.md)。**职责边界（用户明确）：只让模型排序排准，判据为 Rank IC / Top-K 费前超额；执行侧复刻自 quantified_decision，其诊断用原项目回测交易可视化，账户净收益不作模型胜负判据。** [排序质量对照](docs/当前工作日志/排序质量对照_监督目标与模型族.md)：energy_raw 监督全面优于 R10（IC 差 −0.0642、0/13 反超，保持现役监督）；同监督 energy_raw 下四路联合 joint 排序最优（IC +0.1100 > MLP 单路 +0.1032 > GBDT +0.1016，均同 annual 边界；Top5 超额 +0.682 vs +0.495 vs +0.398pp），用户的四支路设计在"排序排准"目标下成立；单路内部 MLP 优于 GBDT。[输入消融](docs/当前工作日志/排序质量对照_监督目标与模型族.md)对照五进一步定位贡献：遮 stage 的 IC −0.0046（11/13 年）、遮 industry −0.0020（10/13）、遮 market +0.0004（4/13），即 stage/industry 是正的协同贡献者、market 对截面排序几乎无贡献。[早期实测记录](docs/当前工作日志/双alpha收益_前视修正与WF实测.md)含两处已更正的口径错误（industry 行业级分数被当个股分数、stage 检测器被用收益尺子量，结论已撤回）。行业面板 2009–2012 经旧版行业名映射补齐，旧版归档于 `docs/archive/2026-12-12/industry_panel_v1/`。
+- `docs/当前分析结果/`：本轮[研究计划](docs/当前分析结果/模型系统性审视优化计划_261211.md)、[年度冻结协议](docs/当前分析结果/model_diagnostic_protocol.md)、[年度审计结果](docs/当前分析结果/stage0_diagnostic_report.md)和[趋势执行 A/B 协议](docs/当前分析结果/趋势执行对齐_AB冻结协议.md)。下一阶段的[趋势延续与执行对齐优化计划](docs/当前工作计划/趋势延续与执行对齐优化计划_261211.md)放在 `docs/当前工作计划/`。旧源码、报告与结果按日期放在相应的 `archive/` 下，不是现役入口。
 
-## 目录结构
+## 当前损失轴与边界复核
 
-```text
-core/                       可复用的数据、特征、标签、评估和模型逻辑
-scripts/
-├── data/                   外部补充数据
-├── pipeline/               数据构建、校验及保留的研究脚本
-├── panels/                 四模型面板与样本索引构建
-├── models/                 阶段 B、模型训练与单模型检验
-├── eval/                   组合层评估
-├── diagnostics/            专项诊断
-├── experiments/            探索实验（隔离于默认训练入口）
-└── common.py               现役构建脚本仍共用的工具
-config/                     路径、标签、消融和模型配置
+2026-12-12 开始执行 [joint 损失轴](docs/当前工作计划/joint损失轴_冻结协议.md)：MSE、Huber、MSE＋同日 pairwise 三臂，2012–2024 双 seed。训练前审计发现旧 `joint_energy` / `joint_ablation` 的 energy 标签仅按信号日隔离，部分事件实际在预测年结束；因此上文对照四/五的“严格无前视”前提不成立，绝对表现及结构/消融结论需在成熟边界修正后复核。本轮按真实 `exit_date` 隔离，并重训 MSE 对照；不覆盖旧档案，不读 OOS、不改生产。入口 `scripts/experiments/train_joint_loss.py`、`scripts/eval/evaluate_joint_loss.py`。
 
-data/                       默认派生数据根（不进 git）
-├── clean/                  清洗后的日频输入
-├── blocks/                 板块构造产物
-├── features/               market_panel_dev、industry_panel_dev、features_{year}、factors_{year}
-├── labels/                 labels_{year} 和关键点标签
-├── labels_causal/          因果事件标签
-├── samples/                rank_index_{year}、stage_panel_{year}
-├── experiments/            实验派生数据
-├── supplement/             外部补充源（如东财业绩预告）
-└── _meta/                  清单、特征白名单与检验报告
-artifacts/models/           模型产物（不改默认选择）
-database/                   原始库，只读（不进 git）
-docs/design/                设计规格
-docs/work_log/              历史过程与证据
-docs/archive/2026-12-05/    旧文档归档
+损失轴已完成：[结果](docs/当前工作日志/joint损失轴_结果.md)。78 个模型全部封存；混合损失相对修正后的 MSE：IC +0.001844、13/13 年正、BH q=.00460，涨跌日均正；Top5 +0.0506pp、9/13 年正、q=.0893，区间跨零。结论是整体排序增益成立于开发对照，但头部增益未过门，不宣称全面改善、不替换基线；Huber 无足够增益证据。
+
+时间窗口轴也已完成：[结果](docs/当前工作日志/joint时间窗口轴_结果.md)。2015–2024同窗下，近1/3年IC与Top5平均均落后全历史；近5年IC几乎相同、Top5 +0.2761pp（7/10正，1年重合），但六项BH q=.1713，未过全面改善门，保留全历史基线、近5年只作头部候选。季度IC不单调衰减，未证明最优重训频率；头部指数暂不扫描。
+
+模型设计转向[信息流与三输出](docs/当前工作计划/信息流与三输出_冻结协议.md)：年度入口此前只训练score，旧路径头未接入，market仅门控；归档旧试验曾做三输出，但未延续至年度训练。新版本保留60日有序摘要、T日状态、覆盖和池化前跨路交互，并显式训练排序/市场路径/个股路径。2015/2019/2024双seed初筛已完成：[结果](docs/当前工作日志/信息流与三输出_结果.md)。原结构补监督IC +.006413、Top5 +.4510pp；新三输出相对原三输出IC −.003720、Top5 −.3536pp，三年头部均落后；八项探索BH均未过门，路径形状MAE未胜端点直线，不晋级、不自动扩展年度。不读OOS、不改生产或执行。
+
+退化诊断的[训练成熟度内部验证](docs/当前工作计划/训练成熟度内部验证_冻结协议.md)已完成：[结果](docs/当前工作日志/训练成熟度内部验证_结果.md)。2014/2018/2023、原/新三输出双seed固定16轮，204份逐轮权重全部验签。新结构8→16轮训练三项MSE均下降，但验证残差MSE六组全升、市场MSE五组升；验证energy IC均值−.005736、R10 IC−.002184，不支持仅靠延长训练修复。市场共享/耦合传播仍是待干预假设，未确证因果冲突；不选择epoch、不读取2024预测年、不替换基线。
+
+[市场辅助梯度隔离](docs/当前工作计划/市场辅助梯度隔离_冻结协议.md)已完成：[结果](docs/当前工作日志/市场辅助梯度隔离_结果.md)。204份权重验签；仅detach市场头输入、保留市场前向。固定8轮验证energy/R10 IC平均+.002045/+.000905，16轮+.005916/+.009131，但2018排序未稳定改善；市场验证MSE两轮各六组全改善，支持缓解市场辅助过拟合，不证明排序全面恢复。同配置GPU重训后期轨迹存在可见差异，不以小幅均值确证增量；不选epoch、不晋级。
+
+[市场辅助低频更新结果](docs/当前工作日志/市场辅助低频更新_结果.md)：第8轮市场验证MSE下降12.6%（6/6），energy/R10 IC差为+.000248/−.001841，排序无稳定增益。[协议](docs/当前工作计划/市场辅助低频更新_冻结协议.md)：同链路every1/every4配对重训；每4个8日块累计有效标签加权平均的市场梯度，用单一AdamW注入，排序/残差每块更新。不乘4，因此辅助累计强度及专属参数优化器时钟也改变，非纯频率因果对照；固定内部三折双seed16轮、不选epoch、不晋级。
+
+[市场交互限制](docs/当前工作日志/市场交互限制_结果.md)、[四种梯度方向](docs/当前工作日志/市场梯度方向_结果.md)和[独立市场分支容量](docs/当前工作日志/独立市场分支容量_结果.md)已封存。只让市场监督学习市场状态并未消除过拟合；8346→1738参数使第8轮市场验证MSE降46.6%（6/6），但Energy/R10 IC差仅+.001161/+.000586，双种子方向不一致，不晋级。[性能实测](docs/当前工作日志/多日并行_性能验证.md)采用单模型2日并行，[双流测试](docs/当前工作计划/市场梯度方向与容量_冻结协议.md)吞吐仅串行的0.962倍。[路径复用诊断](docs/当前工作日志/路径复用诊断_结果.md)显示市场路径在内部验证窗没有超过零预测的技能，加回公共路径使个股路径误差放大38–88%；隔离市场梯度后Top5费前超额小幅正差，但不足以晋级。
+
+R10 排序实验使用 `scripts/experiments/train_r10_settled.py`。到期停牌顺延到首个复牌日开盘，持有期间退市记为 −50%。[六年同名单复算、训练命令与边界](docs/当前工作日志/R10停牌顺延与退市结算复核.md)记录了新口径，原封存实验的入口保留旧口径。
+
+## 年度模型诊断
+
+从项目根使用 `config.pipeline.TORCH_PYTHON` 指定的解释器（联机机器为 `G:/ai_proj/quantified_decision/.venv/Scripts/python.exe`）。已具备开发面板时，不必重建数据；跑诊断时不要刷新白名单、特征或行情。
+
+```bash
+PY='G:/ai_proj/quantified_decision/.venv/Scripts/python.exe'
+"$PY" -X utf8 -B -m pytest -q
+"$PY" -X utf8 -B -u scripts/experiments/diagnose_models.py --preflight --years 2012 2024
+"$PY" -X utf8 -B -u scripts/experiments/diagnose_models.py
+"$PY" -X utf8 -B -u scripts/eval/summarize_model_diagnostics.py
 ```
 
-`scripts/pipeline/` 不是历史归档：开发样本的 clean、特征和标签仍复用这里的构建器。
-例如 `scripts/pipeline/32_build_labels_v2.py` 仍被因果标签构建和阶段 B 调用。
+训练入口单进程持锁；`--years` 可只补指定年度，已封存的臂不重训。结果在 `data/experiments/model_diagnostics/annual_r1_joint_v2/`，权重与归一化、候选和分数分开绑定。汇总只读封存分数，换评价尺不重训；仅有部分折时可用 `--partial` 验证档案，不做模型胜负判定。历史回归可显式运行 `-m pytest -q tests/archive/261210`。
 
-## 补充因子（2026-12-06）
+## 重建开发数据
 
-`core/features/anomalies.py` 从 baostock 源重建 34 列个股层因子（彩票/流动性/隔夜-日内/
-52 周高点/基本面动量/趋势位置），落在 `data/features/factors_{year}.parquet`；
-market / industry 面板各扩 8 列。调研依据与筛选实验见
-[工作日志 41](docs/work_log/41_因子调研与筛选强度实验.md)。业绩预告若 baostock 同步滞后，
-补充入口为 `scripts/data/fetch_forecast_supplement.py`。
+依次运行 `scripts/pipeline/` 中的 `build_clean.py --development`、`align_clean_schema.py`、`build_market_daily.py --development`、`build_blocks.py`；特征顺序为 `build_features.py`（A）→ `build_features_residual.py`（A′）→ `build_features_liquidity.py`（I/J）→ `build_features_age.py`（B）→ `build_features_context.py` → `build_features_position.py` → `add_reused_cs.py`。空数据根应从 `config/feature_whitelist.csv` 初始化 `data/_meta/feature_whitelist.csv`，不要复跑历史特征筛选覆盖它。
 
-## 外部源准入与特征层扩展门禁（2026-12-08）
+`build_event_labels.py --development` 生成 v2 标签，`build_causal_event_labels.py` 生成因果事件尺；然后从 `scripts/panels/` 运行 factor、market、industry、rank index 和 stage 面板入口（rank index 用 `--development`）。需要关键点批次时先 `calibrate_keypoint.py` / `calibrate_causal_keypoint.py`，再运行对应 `build_keypoint_panel.py` / `build_causal_keypoint_panel.py` 的 `--split train`、`--split val`。
 
-`zzshare` 与 `easy-tdx-plus` 实测无数据增量、不满足准入，已写入[设计 04 §7](docs/design/04_特征层数据源扩展.md) 的淘汰侧。
-库内候选源的扩展按[工作日志 55](docs/work_log/55_外部源准入与特征层扩展门禁.md) 跑到终判：
-`scripts/data/build_market_source_features.py` 写实验派生与清单，`scripts/diagnostics/72_market_source_gate.py` 跑 §5 门禁；
-交互感知修订后的结果为 `NO_PROMOTION_INCREMENT_FAILED`（旧单因子 IC / Ridge 版判定已证伪，留 `_meta/market_source_gate_linear_refuted.json` 作对照），权威面板与配置未改。
-
-## OOS 一次性对比（2026-12-09）
-
-按 `report_once` 解锁 2025–2026，派生数据隔离在 `oos/`，现役 `data/` 未改。研究侧 `rank_gbdt_causal` 与原项目 T147 NAM 的原生回测及同尺对比见[工作日志 65](docs/work_log/65_OOS双项目生产模型回测对比.md)：同尺选股无显著差异，原生执行口径不可直接比较。不改权重、阈值或现役数据；仅修正未使用的 `RANK_PRODUCTION` 名称常量。
-
-## 关键约束
-
-1. 原始库只读：`file:...?mode=ro`；派生数据写 `data/`。
-2. 行业与财务 as-of；行业映射在 `data/industry_map.csv`。
-3. 标签不下沉特征；`energy_label` 须与未来收益单调。
-4. 市场级列不进截面模型（F 族红线）。
-5. 交易成本显式传参：买 0.0008 / 卖 0.0013。
-6. `--development` 是按 Train/Val 截断的有界样本模式，不是目录开关。OOS 2025–2026 锁定（`report_once`），不参与这里的构建或验证，不得为旧诊断回填。
-
-## 环境
-
-- 训练及阶段 B 使用已有解释器 `G:/ai_proj/quantified_decision/.venv/Scripts/python.exe`，其余入口按脚本依赖使用项目 Python。
-- 本分支只复用该解释器与第三方库，不导入原项目代码、不读取其缓存、模型或结论。
-
-## 从项目根目录运行
-
-默认使用本项目的 `data/`，不需要设置 `QUANTIFIED_DATA_DIR` 或预建开发期镜像。以下是入口与执行顺序，不表示已验收；只在输入库和派生目录都经授权且仅含允许样本时运行，输入库仅以只读方式打开。已有匹配的派生数据时不必重建。
-
-1. **阶段 A：构建。** clean、基础市场输入、标签和 rank 索引用各自的 `--development`：
-   ```bash
-   python scripts/pipeline/01_build_clean.py --development
-   python scripts/pipeline/03_align_clean_schema.py --no-report
-   python scripts/pipeline/04_build_market_panel.py --development
-   python scripts/pipeline/19_build_blocks.py
-   python scripts/pipeline/05_build_features.py
-   python scripts/pipeline/12_build_features_a_prime.py
-   python scripts/pipeline/16_build_features_ij.py
-   python scripts/pipeline/17_build_features_b.py
-   python scripts/pipeline/20_build_features_rest.py
-   python scripts/pipeline/23_build_features_k.py
-   python scripts/pipeline/18_add_reused_cs.py
-   python scripts/pipeline/32_build_labels_v2.py --development --workers 2
-   python scripts/panels/build_factor_panel.py
-   python scripts/panels/build_market_panel.py
-   python scripts/panels/build_industry_panel.py
-   python scripts/panels/build_rank_index.py --development
-   python scripts/panels/build_stage_panel.py
-   ```
-   市场、行业面板的默认输出与训练读取共用同一套 `data/features/*_panel_dev.parquet`；文件名中的 `_dev` 表示样本截止于 Val，不代表另一套目录。按年抽样或使用非默认行业口径时必须指定实验 `--out`（项目内用 `data/experiments/`，或指向独立输出目录），不得覆盖现役面板；另存面板不刷新现役侧车报告。
-   因果事件标签构建入口是 `scripts/pipeline/58_build_labels_causal.py`；现役关键点标签为 v2 起点中心，标定与面板见[关键点趋势标签设计](docs/design/03_关键点趋势标签设计.md)；因果化版本已归档至 `docs/archive/2026-12-08/05_关键点标签因果化.md`。
-2. **检查完整性、再过阶段 B。** 入口为 `python scripts/pipeline/00_pipeline_integrity.py` 和 `python scripts/models/check_stage_b.py`。报告分别写入 `data/_meta/integrity_report.json` 和 `data/_meta/stage_b_gate.json`；后者核对 22 项及当前数据和代码指纹。#20 分别调用 market、industry、Rank Transformer 及因果关键点真实入口，各做 seed 7/27、1 epoch。因果关键点使用固定的一年 Train/Val 烟测窗口，并检查三组 N/U/D 软目标、预测形状、逐组概率和及 Train 归一化；其 Train/Val 批次也纳入指纹。独立 smoke 不保存权重，不代替阶段 B 或模型准入；旧七分类训练入口已退役。
-3. **阶段 C/D：检验与训练。** `scripts/models/train_market.py --mode check`、`scripts/models/train_industry.py --mode check` 分别做可预测性检验，不通过则不建对应模型。Rank 入口为 `scripts/models/train_rank_gbdt.py` 和 Transformer 对照 `scripts/models/train_rank.py`；因果 Rank 入口 `scripts/models/train_rank_gbdt_causal.py` 维持独立产物名，不改变默认模型。`scripts/models/train_stage_keypoint.py` 为现役 v2 诊断入口，`scripts/models/train_stage_keypoint_causal.py` 仅保留为归档对照。stage 的主判据是位置/事件口径（`scripts/diagnostics/49_event_accuracy.py`），不以 fwd20 收益定门禁；两份研究报告都不能当默认组合门控。在用的 `stage_panel_{year}` 基座和共享 `stage_label` 字段不因七分类训练器退役而移除。
-4. **阶段 E/F：评估。** **现役组合层入口是 `scripts/eval/62_rank_combo_eval.py`**（因果尺上 rank_gbdt_causal Top5 核验，双 seed，default `--reps 1000`；核验产物另存 `data/experiments/combo_verify/`，不覆盖历史 `_meta/rank_retrain_eval.json`）；评价尺原语在 `core/eval/ruler.py`，`scripts/diagnostics/59_causal_vs_legacy.py` 同口径对照 legacy vs causal 两尺。专项诊断位于 `scripts/diagnostics/`。`scripts/eval/60_combo_backtest.py` 的三级联口径（market+industry+非因果 rank）结论已作废，**不可重跑**；仅其 builder 函数仍被 `56_exec_alignment.py`/`57_level_mismatch.py` 作取证诊断复用，不得当作现役组合结果。历史 `56_exec_alignment.py` 已从候选入口退役：Q0 的全表滚动可能跨证券，Q3b 固定尝试读 2025；历史源码与工作日志保留取证，不作为现役验收。阶段 F OOS 无限期搁置，不打开 2025–2026；见[实现计划与检验标准](docs/design/02_实现计划与检验标准.md) §4。
+传统模型的训练前门禁仍是 `scripts/models/check_stage_b.py`；重构会使旧代码指纹失效，应在准备重训传统模型时重新通过门禁。本轮年度 R1 对照不重建传统模型权重或改费率配置。

@@ -5,8 +5,15 @@
       早上判断 required 日期；法定节假日当天的行情校验由 check_market_data_freshness
       兜底（休市日指数数据不会到位，自动 fail-closed）。
 
-国务院公布次年放假安排后重跑本脚本，即可把外推区间替换为精确日历。
-输出：database/system_data/trade_calendar.json
+更新频率：**年频**。权威日历只在国务院公布次年放假安排后扩展，日频/季频拉取
+都是重复同一份历史。本脚本挂在工作日 18:30 的 update_daily_data.py 末尾，
+每天只做零成本的 needs_refresh() 门禁判断，实际联网生成一年一次（年初触发）。
+手动直接运行本脚本仍为强制生成（覆盖当年权威区间）。
+
+会话：baostock 查询统一走 BaostockFetcher._bs_login + _bs_query（跨进程会话锁
++ 配额护栏），不再自行裸调 bs.login()/logout()，避免与日更流程争抢会话。
+
+输出：database/system_data/trade_calendar.json（运行时数据，不随代码入库）
 """
 import json
 import socket
@@ -16,37 +23,83 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
-    sys.path.insert(0, str(PROJECT_ROOT))
-
-import baostock as bs
+    sys.path.insert(0, PROJECT_ROOT)
 
 from config.baostock_config import SYSTEM_DATA_DIR
 
 OUTPUT_PATH = Path(SYSTEM_DATA_DIR) / 'trade_calendar.json'
 PROJECTION_YEARS = 4
+# 年初权威数据未及时扩展时的重试间隔：避免 exact_through 年份持续落后导致
+# 每天联网重拉（退化成日频）。正常年份拉一次后年份对齐，整年不再触发。
+RETRY_INTERVAL_DAYS = 30
 
 
-def fetch_exact_days():
-    """从 baostock 拉取权威交易日历（只取 is_trading_day='1'）。"""
-    socket.setdefaulttimeout(20)
-    login = bs.login()
-    if login.error_code != '0':
-        raise RuntimeError(f'baostock 登录失败: {login.error_msg}')
+def needs_refresh(now=None, path=None) -> bool:
+    """年频门禁：权威区间年份落后于当前年份时刷新；文件缺失/损坏同样刷新。
+
+    只读本地 JSON，零网络成本，可每天调用。以 exact_through（baostock 权威
+    末日）而非 projected_through（weekday 外推）为判据——后者永远是未来年份，
+    不能反映权威数据是否更新。
+
+    退避：若年份已落后但上次生成距今天数 < RETRY_INTERVAL_DAYS，说明刚尝试过
+    而权威数据尚未扩展，本轮跳过，至多每月重试一次，不会退化为日频。
+    """
+    target = Path(path or OUTPUT_PATH)
+    if not target.exists():
+        return True
     try:
-        rs = bs.query_trade_dates(
-            start_date='1990-01-01', end_date=f'{date.today().year}-12-31')
-        if rs.error_code != '0':
-            raise RuntimeError(f'baostock 查询交易日历失败: {rs.error_msg}')
-        days = []
-        while rs.next():
-            row = rs.get_row_data()
-            if row[1] == '1':
-                days.append(row[0])
-        if not days:
-            raise RuntimeError('baostock 交易日历为空')
-        return sorted(set(days))
-    finally:
-        bs.logout()
+        payload = json.loads(target.read_text(encoding='utf-8'))
+        if not isinstance(payload, dict):
+            return True
+        exact_through = payload.get('exact_through')
+        if not isinstance(exact_through, str) or len(exact_through) < 4:
+            return True
+        now_dt = now or datetime.now()
+        if int(exact_through[:4]) >= now_dt.year:
+            return False
+        generated_at = payload.get('generated_at')
+        if isinstance(generated_at, str):
+            try:
+                generated_dt = datetime.fromisoformat(generated_at)
+                if (now_dt - generated_dt).days < RETRY_INTERVAL_DAYS:
+                    return False
+            except ValueError:
+                pass
+        return True
+    except (OSError, ValueError, TypeError, AttributeError):
+        return True
+
+
+def _session_login():
+    """复用带跨进程锁的会话登录（幂等：已登录时直接返回 True）。"""
+    from core.data.baostock_fetcher import BaostockFetcher
+    return BaostockFetcher._bs_login()
+
+
+def _session_logout():
+    from core.data.baostock_fetcher import BaostockFetcher
+    BaostockFetcher.logout()
+
+
+def fetch_exact_days(today=None):
+    """从 baostock 拉权威交易日历（只取 isTradingDay='1'）。调用方须已登录。"""
+    from core.data.baostock_fetcher_methods import _bs_query
+
+    today = today or date.today()
+    socket.setdefaulttimeout(20)
+    rs = _bs_query('query_trade_dates',
+                   start_date='1990-01-01', end_date=f'{today.year}-12-31')
+    if rs is None or not getattr(rs, 'data', None):
+        raise RuntimeError('baostock 交易日历为空或查询失败')
+    days = []
+    for row in rs.data:
+        if len(row) > 1 and str(row[1]).strip() == '1':
+            day = str(row[0]).strip()[:10]
+            if day:
+                days.append(day)
+    if not days:
+        raise RuntimeError('baostock 交易日历为空')
+    return sorted(set(days))
 
 
 def project_future_days(exact_days, through_year):
@@ -62,24 +115,59 @@ def project_future_days(exact_days, through_year):
     return projected
 
 
-def main():
-    exact = fetch_exact_days()
-    through_year = date.today().year + PROJECTION_YEARS
+def generate(today=None, output_path=None):
+    """生成日历文件；调用方负责登录/注销会话。返回写入摘要。"""
+    today = today or date.today()
+    now = datetime.combine(today, datetime.now().time())
+    exact = fetch_exact_days(today)
+    through_year = today.year + PROJECTION_YEARS
     projected = project_future_days(exact, through_year)
     days = sorted(set(exact) | set(projected))
     payload = {
         'source': 'baostock query_trade_dates',
-        'generated_at': datetime.now().isoformat(timespec='seconds'),
+        'generated_at': now.isoformat(timespec='seconds'),
         'exact_through': exact[-1],
         'projected_through': f'{through_year}-12-31',
         'dates': days,
     }
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT_PATH.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding='utf-8')
-    print(f'交易日历已写入 {OUTPUT_PATH}: '
-          f'精确 {len(exact)} 天（至 {exact[-1]}），'
-          f'外推 {len(projected)} 天（至 {through_year}-12-31），合计 {len(days)} 天')
+    target = Path(output_path or OUTPUT_PATH)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding='utf-8')
+    summary = (f'交易日历已写入 {target}: 精确 {len(exact)} 天（至 {exact[-1]}），'
+               f'外推 {len(projected)} 天（至 {through_year}-12-31），合计 {len(days)} 天')
+    print(summary)
+    return summary
+
+
+def refresh_if_needed(now=None, output_path=None):
+    """日更流程入口：年频门禁 + 带锁会话。返回是否真正生成。
+
+    门禁在登录之前判断，避免绝大多数日子里无谓占用 baostock 会话锁。
+    异常向上抛，由调用方（日更流程）捕获，不影响已同步的行情数据。
+    """
+    if not needs_refresh(now=now, path=output_path):
+        print('交易日历权威区间已是本年版本，跳过（年频门禁）。')
+        return False
+    if not _session_login():
+        raise RuntimeError('baostock 登录失败，交易日历未更新')
+    try:
+        generate(today=(now.date() if now else None), output_path=output_path)
+    finally:
+        _session_logout()
+    return True
+
+
+def main():
+    """手动运行：强制生成（重跑本脚本即可把外推区间换成权威日历）。"""
+    if not _session_login():
+        print('[ABORT] baostock 登录失败')
+        return 1
+    try:
+        generate()
+    finally:
+        _session_logout()
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    sys.exit(main())

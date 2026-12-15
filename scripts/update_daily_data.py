@@ -481,6 +481,19 @@ def _update_all_stocks_impl(incremental=True, workers=None, start_date=None, end
         print(f"[警告] 因子缓存更新未完成，已同步的行情不受影响: {e}")
         traceback.print_exc()
 
+    # ── 第六步：交易日历（年频门禁，权威区间落后才联网生成） ──
+    # needs_refresh 只读本地 JSON，日常 364 天零成本跳过；年初首次日更才走
+    # 带会话锁的生成链路。失败只记日志：日历外推区间已覆盖未来 4 年，
+    # 缺一次权威刷新不会中断行情同步，也不影响买入（新鲜度检查兜底）。
+    print("\n--- 第六步: 更新交易日历（年频门禁）---")
+    try:
+        from scripts.generate_trade_calendar import refresh_if_needed
+        refresh_if_needed()
+    except Exception as e:
+        import traceback
+        print(f"[警告] 交易日历更新未完成，已同步的行情不受影响: {e}")
+        traceback.print_exc()
+
 
 def main():
     parser = argparse.ArgumentParser(description='股票数据增量更新脚本')

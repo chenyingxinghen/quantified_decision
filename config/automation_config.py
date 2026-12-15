@@ -19,8 +19,30 @@ TRADER_TYPE = 'ths'
 # 具体格式参照 easytrader 的文档: https://github.com/shidenggui/easytrader
 CONFIG_JSON_PATH = os.path.join(os.getcwd(), 'config', 'trader.json')
 
+# 下单程序（同花顺 xiadan.exe）绝对路径。trader_interface.connect 与
+# connection_guard._client_processes 共用，避免两处路径漂移导致误杀/连错进程。
+TRADER_EXE_PATH = r'F:\同花顺\同花顺\xiadan.exe'
+
 # 是否启用模拟模式 (Dry Run): 仅生成日志和虚拟交易记录，不发单到券商
 DRY_RUN = False
+
+
+# ==============================================================================
+# 1b. 下单客户端连接守护（失联检测 / 重连 / 重启）
+# ==============================================================================
+
+# 连续 N 次探测失败才触发恢复，避免单次 GUI 抖动引发重启。
+CONNECTION_FAIL_THRESHOLD = 2
+
+# 两次硬重启的最小间隔（秒），防止卡死循环中反复 kill/start。
+CONNECTION_RESTART_COOLDOWN_SEC = 300
+
+# 窗口前的安全边距（秒）：窗口开始前这段时间内也只重连不杀进程，
+# 避免重启过程跨进买入/卖出窗口打断在途委托。
+CONNECTION_RESTART_SAFETY_MARGIN_SEC = 120
+
+# 重启后等待下单进程出现的超时（秒）。
+CONNECTION_RESTART_TIMEOUT_SEC = 30
 
 # 是否允许在多窗口模式下执行
 MULTI_WINDOW = True

@@ -17,7 +17,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(_
 sys.path.insert(0, PROJECT_ROOT)
 
 from core.automation.easytrader_patch import RobustClientTrader, get_patched_trader
-from config.automation_config import TRADER_TYPE, CONFIG_JSON_PATH, DRY_RUN
+from config.automation_config import TRADER_TYPE, CONFIG_JSON_PATH, DRY_RUN, TRADER_EXE_PATH
 
 # 配置日志
 logging.basicConfig(
@@ -38,6 +38,9 @@ class AutoTrader:
         self.is_connected = False
         self.dry_run = DRY_RUN
         
+        # 下单程序路径（连接与守护共用同一配置）
+        self.client_exe_path = TRADER_EXE_PATH
+
         # 确保数据目录存在
         os.makedirs(os.path.join(PROJECT_ROOT, "database",'system_data', "automation"), exist_ok=True)
         
@@ -87,9 +90,8 @@ class AutoTrader:
             
         try:
             logger.info(f"正在连接 {TRADER_TYPE} 客户端...")
-            self.user = get_patched_trader('ths') 
-            exe_path = r'F:\同花顺\同花顺\xiadan.exe'
-            self.user.connect(exe_path)
+            self.user = get_patched_trader('ths')
+            self.user.connect(TRADER_EXE_PATH)
             self.is_connected = True
             logger.info("客户端连接成功。")
             return True

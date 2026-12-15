@@ -26,6 +26,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, PROJECT_ROOT)
 
 from core.automation.trader_interface import AutoTrader
+from core.automation.connection_guard import ConnectionGuard
 from core.automation.execution_controller import (
     ExecutionController, numpy_json_default, DataFreshnessError,
     check_market_data_freshness, check_buy_signal_freshness,
@@ -379,11 +380,15 @@ def main_loop():
 
     trader = AutoTrader()
     controller = ExecutionController(trader)
-    
-    # 初始化：连接并尝试获取信号
-    if not trader.connect():
-        logger.error("无法连接交易客户端，请确保同花顺已登录。")
-        if not DRY_RUN: return
+    guard = ConnectionGuard(trader)
+
+    # 初始化：交给连接守护器。启动失败不再直接退出进程，而是由守护器做
+    # 有界重试 + （窗口外）重启下单程序；最终失败也保留调度器，让心跳
+    # 和定时健康检查继续尝试恢复，避免一次启动抖动导致整天无人值守。
+    if not guard.startup_connect():
+        logger.error("启动连接失败，进入后台恢复模式（心跳/健康检查将持续尝试）。")
+        if DRY_RUN:
+            logger.warning("DRY_RUN 模式继续运行。")
 
     logger.info("-" * 60)
 
@@ -413,16 +418,23 @@ def main_loop():
         """定时任务：执行买入"""
         if datetime.now().weekday() >= 5: return
         logger.info("=== 执行买入 ===")
-        controller.execute_buys()
+        # 下单动作持锁：健康检查在锁内不探测、不重启，避免打断在途委托。
+        with guard.trade_action():
+            controller.execute_buys()
 
     def job_execute_sells():
         """定时任务：执行卖出（尾盘）"""
         if datetime.now().weekday() >= 5: return
         logger.info("=== 执行尾盘卖出 ===")
-        controller.execute_sells()
+        with guard.trade_action():
+            controller.execute_sells()
+
+    def job_connection_health():
+        """连接健康检查：失联时按窗口策略重连/重启。窗口内只重连不杀进程。"""
+        guard.ensure_connected()
 
     def job_heartbeat():
-        """心跳日志"""
+        """心跳日志 + 连接健康快照（真正的恢复由 job_connection_health 负责）"""
         logger.info(f"心跳 | 客户端状态: {'已连接' if trader.is_connected else '未连接'} | {datetime.now().strftime('%H:%M:%S')}")
 
     def job_update_entry_prices():
@@ -469,6 +481,13 @@ def main_loop():
 
     # 4. 盘中心跳日志 (每半小时一次)
     scheduler.add_job(job_heartbeat, CronTrigger(day_of_week='mon-fri', hour="9-15", minute="0,30"))
+
+    # 4b. 连接健康检查（每 5 分钟一次，盘中 8:30-15:00）。
+    #     下单动作持锁期间守护器会跳过探测/重启，不与在途委托冲突。
+    scheduler.add_job(job_connection_health, CronTrigger(
+        day_of_week='mon-fri', hour="8-14", minute="0,5,10,15,20,25,30,35,40,45,50,55"))
+    scheduler.add_job(job_connection_health, CronTrigger(
+        day_of_week='mon-fri', hour="15", minute="0"))
 
     # 5. 启动时检查：如果当前就在交易窗口内，则立即触发一次买入/卖出检查
     now_str = datetime.now().strftime("%H:%M:%S")

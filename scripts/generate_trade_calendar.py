@@ -115,26 +115,62 @@ def project_future_days(exact_days, through_year):
     return projected
 
 
+def _generate_year_notice(year):
+    """尝试用国务院通知解析指定年份的 A股交易日；失败返回 None 由调用方降级。"""
+    try:
+        from core.data.holiday_calendar import generate_year_from_notice
+        result = generate_year_from_notice(year)
+        return result['dates'], result['source']
+    except Exception as e:
+        print(f'[警告] {year} 年国务院通知解析失败，将降级 weekday 外推: {e}')
+        return None, None
+
+
 def generate(today=None, output_path=None):
-    """生成日历文件；调用方负责登录/注销会话。返回写入摘要。"""
+    """生成日历文件；调用方负责登录/注销会话。返回写入摘要。
+
+    双源：
+      - 历史年份（baostock 权威区间）→ query_trade_dates；
+      - 当前年及以后 → 国务院办公厅通知解析（能识别法定节假日，且比 baostock
+        同步早约 1~2 个月）；解析失败才退回 weekday 外推。
+    """
     today = today or date.today()
     now = datetime.combine(today, datetime.now().time())
-    exact = fetch_exact_days(today)
+    exact = fetch_exact_days(today)  # baostock 权威历史（至 exact[-1]）
+    exact_year = date.fromisoformat(exact[-1]).year
     through_year = today.year + PROJECTION_YEARS
+
+    # baostock 权威区间之后的年份：逐个尝试国务院通知解析（一次网络请求/年）。
+    # 权威区间内的年份直接用 baostock，不被通知解析覆盖（数据更可靠）。
+    notice_days = {}
+    for year in range(exact_year + 1, through_year + 1):
+        days, _src = _generate_year_notice(year)
+        if days:
+            notice_days[year] = days
+
     projected = project_future_days(exact, through_year)
-    days = sorted(set(exact) | set(projected))
+    days = set(exact) | set(projected)
+    for year, ydays in notice_days.items():
+        # 用通知解析的精确交易日替换该年份的 weekday 外推
+        days = {d for d in days if not d.startswith(f'{year}-')} | set(ydays)
+
+    notice_years = sorted(notice_days)
+    days = sorted(days)
     payload = {
-        'source': 'baostock query_trade_dates',
+        'source': 'baostock query_trade_dates + 国务院办公厅通知解析'
+                  if notice_years else 'baostock query_trade_dates',
         'generated_at': now.isoformat(timespec='seconds'),
         'exact_through': exact[-1],
         'projected_through': f'{through_year}-12-31',
+        'notice_years': notice_years,
         'dates': days,
     }
     target = Path(output_path or OUTPUT_PATH)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(payload, ensure_ascii=False, indent=1), encoding='utf-8')
-    summary = (f'交易日历已写入 {target}: 精确 {len(exact)} 天（至 {exact[-1]}），'
-               f'外推 {len(projected)} 天（至 {through_year}-12-31），合计 {len(days)} 天')
+    summary = (f'交易日历已写入 {target}: baostock 至 {exact[-1]}，'
+               f'国务院通知解析年份={notice_years or "无"}，'
+               f'外推至 {through_year}-12-31，合计 {len(days)} 天')
     print(summary)
     return summary
 

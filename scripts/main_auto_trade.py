@@ -29,7 +29,7 @@ from core.automation.trader_interface import AutoTrader
 from core.automation.connection_guard import ConnectionGuard
 from core.automation.execution_controller import (
     ExecutionController, numpy_json_default, DataFreshnessError,
-    check_market_data_freshness, check_buy_signal_freshness,
+    check_market_data_freshness, check_buy_signal_freshness, is_trading_day,
 )
 from config.automation_config import (
     AUTO_MIN_CONFIDENCE, AUTO_TOP_N, MAX_POSITIONS_AUTO,
@@ -271,6 +271,11 @@ def recover_signals_on_startup(controller) -> List[Dict]:
         logger.info("启动时间 %s 不在 08:00-09:30 信号补跑窗口内，跳过启动信号检查。", now_str)
         return []
 
+    trading, source = is_trading_day(now)
+    if not trading:
+        logger.info("启动时间 %s 非交易日（判定来源: %s），跳过启动信号补跑。", now_str, source)
+        return []
+
     signals = load_signals_from_file()
     if signals:
         return signals
@@ -401,8 +406,20 @@ def main_loop():
 
     scheduler = BlockingScheduler()
 
+    def should_trade(job_name: str) -> bool:
+        """主流程交易日门禁：按交易日历判定（日历不可用则降级 weekday）。
+
+        连接健康检查/心跳不经过这里——非交易时段也要持续守护下单客户端。
+        """
+        trading, source = is_trading_day()
+        if not trading:
+            logger.info(f"[{job_name}] 今日非交易日（判定来源: {source}），跳过。")
+        return trading
+
     def job_get_signals():
         """定时任务：盘前获取最新信号；已有当日存档则恢复买入列表，不重复打分。"""
+        if not should_trade('信号生成'):
+            return
         archived = load_signals_from_file()
         if archived:
             # 进程可能在窗口外启动（当时不读存档），控制器里还是空列表。
@@ -416,7 +433,8 @@ def main_loop():
 
     def job_execute_buys():
         """定时任务：执行买入"""
-        if datetime.now().weekday() >= 5: return
+        if not should_trade('买入'):
+            return
         logger.info("=== 执行买入 ===")
         # 下单动作持锁：健康检查在锁内不探测、不重启，避免打断在途委托。
         with guard.trade_action():
@@ -424,7 +442,8 @@ def main_loop():
 
     def job_execute_sells():
         """定时任务：执行卖出（尾盘）"""
-        if datetime.now().weekday() >= 5: return
+        if not should_trade('卖出'):
+            return
         logger.info("=== 执行尾盘卖出 ===")
         with guard.trade_action():
             controller.execute_sells()
@@ -439,13 +458,15 @@ def main_loop():
 
     def job_update_entry_prices():
         """买入窗口结束后，用实盘成本价修正 entry_price"""
-        if datetime.now().weekday() >= 5: return
+        if not should_trade('成本价修正'):
+            return
         logger.info("=== 修正入场价（成本价同步）===")
         controller.update_entry_prices_from_positions()
 
     def job_reconcile_unknown():
         """买卖窗口结束后，只读核验 UNKNOWN 委托并回写 tracking，不重发。"""
-        if datetime.now().weekday() >= 5: return
+        if not should_trade('UNKNOWN 核验'):
+            return
         logger.info("=== 核验 UNKNOWN 委托 ===")
         controller.reconcile_unknown_orders()
 

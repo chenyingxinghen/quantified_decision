@@ -587,6 +587,7 @@ class AutomationPersistenceTests(unittest.TestCase):
         module.__dict__.update(
             logger=Mock(),
             controller=controller,
+            should_trade=Mock(return_value=True),
             load_signals_from_file=Mock(return_value=None),
             get_latest_signals=Mock(return_value=[]),
         )
@@ -604,6 +605,7 @@ class AutomationPersistenceTests(unittest.TestCase):
         module.__dict__.update(
             logger=Mock(),
             controller=controller,
+            should_trade=Mock(return_value=True),
             load_signals_from_file=Mock(return_value=[self.signal]),
             get_latest_signals=Mock(return_value=[]),
         )

@@ -107,6 +107,32 @@ def _load_trade_calendar(calendar_path=None):
         raise DataFreshnessError(f'无法读取本地交易日历，禁止自动买入: {e}') from e
 
 
+def is_trading_day(now=None):
+    """统一交易日判定（自动交易主流程入口用）。
+
+    优先按交易日历精确判定（能识别法定节假日）；日历缺失/损坏/未覆盖当日时
+    降级为 weekday 排除周末，并记告警——避免日历运维问题直接停掉实盘流程。
+    买入侧另有 check_buy_signal_freshness → required_daily_data_date 的
+    fail-closed 门禁兜底，降级不会放行过期行情。
+
+    返回 (是否交易日, 判定来源)，来源 ∈ {'calendar', 'weekday-fallback'}。
+    """
+    now = now or datetime.now()
+    today = now.strftime('%Y-%m-%d')
+    try:
+        days = _load_trade_calendar()
+    except DataFreshnessError as e:
+        logger.warning(f"交易日历不可用，降级为 weekday 判定: {e}")
+        return now.weekday() < 5, 'weekday-fallback'
+
+    if not days[0] <= today <= days[-1]:
+        logger.warning(f"日期 {today} 超出交易日历覆盖范围，降级为 weekday 判定")
+        return now.weekday() < 5, 'weekday-fallback'
+
+    index = bisect_left(days, today)
+    return index < len(days) and days[index] == today, 'calendar'
+
+
 def required_daily_data_date(now=None):
     now = now or datetime.now()
     today = now.strftime('%Y-%m-%d')

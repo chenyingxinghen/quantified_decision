@@ -44,6 +44,12 @@ CONNECTION_RESTART_SAFETY_MARGIN_SEC = 120
 # 重启后等待下单进程出现的超时（秒）。
 CONNECTION_RESTART_TIMEOUT_SEC = 30
 
+# 连接健康检查只围绕交易窗口运行（非交易时段没必要维持下单程序会话）。
+# 前置缓冲给守护器留出恢复时间，后置缓冲覆盖窗口尾部可能的重连。
+# 例：买入窗 09:15-09:30 → 密集检查 09:00-09:35；卖出窗 14:50-14:57 → 14:35-15:02。
+CONNECTION_HEALTH_LEAD_MINUTES = 15
+CONNECTION_HEALTH_TAIL_MINUTES = 5
+
 # 是否允许在多窗口模式下执行
 MULTI_WINDOW = True
 

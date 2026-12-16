@@ -30,6 +30,28 @@ logging.basicConfig(
 )
 logger = logging.getLogger("AutoTraderInterface")
 
+# 客户端连接失效的错误特征。除"桌面不可交互"外，必须包含窗口句柄失效——
+# 同花顺被关闭/崩溃/重启后，pywinauto 握着旧 handle，报
+# "Handle xxx is not a vaild window handle"（easytrader 原文拼写错误），
+# 这正是 2026-12-16 买入窗口失联 20 分钟未被识别的根因。
+_DISCONNECTED_ERROR_TOKENS = (
+    "no active desktop",
+    "moving mouse cursor",
+    "not a vaild window handle",   # pywinauto 原拼写
+    "not a valid window handle",
+    "invalid window handle",
+    "window handle is invalid",
+    "process is not running",
+    "no process is running",
+)
+
+
+def is_disconnect_error(exc_or_msg) -> bool:
+    """判断异常/消息是否表示交易客户端连接已失效（句柄失效/桌面不可用/进程退出）。"""
+    text = str(exc_or_msg).lower()
+    return any(token in text for token in _DISCONNECTED_ERROR_TOKENS)
+
+
 class AutoTrader:
     """自动化交易接口包装类 (已集成 Easytrader 补丁)"""
     
@@ -114,9 +136,8 @@ class AutoTrader:
                 return res[0]
             return res
         except Exception as e:
-            err_msg = str(e)
-            if "no active desktop" in err_msg.lower() or "moving mouse cursor" in err_msg.lower():
-                logger.error(f"获取资金失败：桌面不可交互，标记连接失效。")
+            if is_disconnect_error(e):
+                logger.error(f"获取资金失败：客户端连接失效（{e}），标记断开。")
                 self.is_connected = False
                 return None
             logger.error(f"获取资金失败: {e}")
@@ -164,9 +185,8 @@ class AutoTrader:
 
             return positions
         except Exception as e:
-            err_msg = str(e)
-            if "no active desktop" in err_msg.lower() or "moving mouse cursor" in err_msg.lower():
-                logger.error(f"获取持仓失败：桌面不可交互，标记连接失效。原始错误: {e}")
+            if is_disconnect_error(e):
+                logger.error(f"获取持仓失败：客户端连接失效（{e}），标记断开。")
                 self.is_connected = False
                 return None
             logger.error(f"获取持仓失败: {e}")

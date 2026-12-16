@@ -34,11 +34,9 @@ from config.automation_config import (
     CONNECTION_RESTART_SAFETY_MARGIN_SEC, CONNECTION_RESTART_TIMEOUT_SEC,
     TRADER_EXE_PATH,
 )
+from core.automation.trader_interface import is_disconnect_error
 
 logger = logging.getLogger("ConnectionGuard")
-
-# 桌面不可交互的错误特征（与 trader_interface 保持同一判据）
-_DESKTOP_ERROR_TOKENS = ("no active desktop", "moving mouse cursor")
 
 
 def _parse_hhmmss(value: str) -> tuple:
@@ -81,6 +79,7 @@ class ConnectionGuard:
         self._trade_lock = threading.RLock()
         self._consecutive_failures = 0
         self._last_restart_ts = 0.0
+        self._last_soft_reconnect_ts = 0.0
 
     # ── 锁 ──────────────────────────────────────────────────
     def trade_action(self):
@@ -146,7 +145,7 @@ class ConnectionGuard:
             balance = self.trader.get_balance()
         except Exception as e:
             msg = str(e)
-            if any(t in msg.lower() for t in _DESKTOP_ERROR_TOKENS):
+            if is_disconnect_error(e):
                 self.trader.is_connected = False
             return False, msg[:200]
         if not isinstance(balance, dict) or not balance:
@@ -267,11 +266,42 @@ class ConnectionGuard:
         self._last_restart_ts = 0.0
         return self._hard_restart_body()
 
-    def ensure_connected(self, now: Optional[datetime] = None) -> bool:
-        """健康检查入口：连续失败达阈值后按窗口策略恢复。返回是否已健康。
+    # 窗口内软重连的最小间隔：防止每次探测都重连造成抖动/抢占前台。
+    SOFT_RECONNECT_MIN_INTERVAL_SEC = 60
 
-        并发口径：probe() 只在无下单动作时返回真实结果；确认要恢复时再
-        一次性非阻塞抢锁，恢复全程持锁，确保软/硬重连都不会撞上下单。
+    def soft_reconnect_now(self) -> bool:
+        """买入 job 在锁内主动调用的即时软重连（不节流、不抢锁）。
+
+        调用方已持 trade_action 锁（买入 job），无并发下单；软重连只重建
+        pywinauto 连接，不杀进程、不提交委托，安全。
+        """
+        ok = self._soft_reconnect()
+        if ok:
+            self._last_soft_reconnect_ts = time.time()
+            self._consecutive_failures = 0
+        return ok
+
+    def _soft_reconnect_throttled(self) -> Optional[bool]:
+        """窗口内即时软重连（带节流）。None=节流跳过。
+
+        软重连（trader.connect 重建 pywinauto 连接到现有窗口）不杀进程、不提交
+        委托，属于安全操作，**不需要 trade_action 锁**——旧实现把它和硬重启
+        一起挡在锁后，导致买入 job 每分钟拿锁时恢复被饿死（2026-12-16 事故）。
+        """
+        now_ts = time.time()
+        if now_ts - self._last_soft_reconnect_ts < self.SOFT_RECONNECT_MIN_INTERVAL_SEC:
+            logger.debug("软重连节流中，跳过本次。")
+            return None
+        self._last_soft_reconnect_ts = now_ts
+        return self._soft_reconnect()
+
+    def ensure_connected(self, now: Optional[datetime] = None) -> bool:
+        """健康检查入口：按窗口策略恢复。返回是否已健康。
+
+        并发口径（2026-12-16 修复）：
+          - 软重连（窗口内）不需要锁，即时执行——它不碰在途委托，被锁挡住会
+            造成恢复饥饿；
+          - 只有硬重启（窗口外 kill 进程）才抢 trade_action 锁，且不排队等待。
         """
         result = self.probe()
         if result['skipped']:
@@ -287,25 +317,42 @@ class ConnectionGuard:
             f"进程存活={result['process_alive']} GUI可交互={result['gui_ready']} "
             f"原因={result['detail']}"
         )
+        now = now or datetime.now()
+        in_window = self.in_trade_window(now, margin_sec=self.safety_margin_sec)
+
+        if in_window:
+            # 窗口内：不等阈值累积，进程已不在/句柄失效就立即软重连（带节流）。
+            # 硬失联（进程不在）优先于阈值，避免"2 次 × 5 分钟"错过整个买入窗口。
+            hard_lost = result['process_alive'] is False
+            if hard_lost or self._consecutive_failures >= self.fail_threshold:
+                ok = self._soft_reconnect_throttled()
+                if ok is None:
+                    return False
+                if ok:
+                    self._consecutive_failures = 0
+                    logger.info("客户端恢复成功（窗口内即时重连）。")
+                else:
+                    logger.error("客户端恢复失败（窗口内即时重连）。")
+                return ok
+            return False
+
+        # 窗口外：达阈值 + 硬重启（需抢锁，不排队）。
         if self._consecutive_failures < self.fail_threshold:
             return False
         if not self._lock_free():
-            logger.warning("下单动作进行中，跳过本轮连接恢复（委托结果未确认前不碰客户端）。")
+            logger.warning("下单动作进行中，跳过本轮客户端重启（委托结果未确认前不碰客户端）。")
             return False
 
         try:
-            now = now or datetime.now()
-            # 窗口内（含前置安全边距）只重连，绝不杀进程。
-            in_window = self.in_trade_window(now, margin_sec=self.safety_margin_sec)
-            ok = self._soft_reconnect() if in_window else self._hard_restart_body()
+            ok = self._hard_restart_body()
         finally:
             self._trade_lock.release()
 
         if ok:
             self._consecutive_failures = 0
-            logger.info(f"客户端恢复成功（{'重连' if in_window else '重启+重连'}）。")
+            logger.info("客户端恢复成功（窗口外重启+重连）。")
         else:
-            logger.error(f"客户端恢复失败（{'窗口内仅重连' if in_window else '重启+重连'}）。")
+            logger.error("客户端恢复失败（窗口外重启+重连）。")
         return ok
 
     def startup_connect(self, now: Optional[datetime] = None) -> bool:

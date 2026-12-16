@@ -374,8 +374,11 @@ class ExecutionController:
         在「不知道」和「全部卖掉」之间正确的选择是持有（见 _rebuild_meta_from_position）。
     """
 
-    def __init__(self, trader: AutoTrader):
+    def __init__(self, trader: AutoTrader, guard=None):
         self.trader = trader
+        # 连接守护器（可选注入，duck typing 避免循环依赖）：买入读资金失败且
+        # 判定客户端失联时，用它的软重连重试一次（2026-12-16 事故修复）。
+        self.guard = guard
         self.signals_cache = []  # 存储待执行的买入信号
 
         # 本地状态追踪
@@ -711,17 +714,25 @@ class ExecutionController:
 
         logger.info("步骤1: 获取账户资金...")
         balance = self.trader.get_balance()
-        if not balance:
-            if not self.trader.is_connected:
-                logger.warning("  → 桌面不可用，等待恢复后继续买入...")
-                if not self.trader.wait_for_desktop(timeout_seconds=300):
-                    logger.error("  → 桌面恢复超时，取消本次买入。")
-                    return
-                logger.info("  → 桌面已恢复，重新获取资金...")
-                balance = self.trader.get_balance()
-            if not balance:
-                logger.warning("  → 资金数据获取失败（GUI 异常或验证码），取消买入。")
+        if not balance and self.guard is not None and not self.trader.is_connected:
+            # 断连（句柄失效/进程退出）：买入 job 正持锁，此处软重连重建 pywinauto
+            # 连接到现有窗口，不提交委托、不杀进程，安全；只重试一次。
+            logger.warning("  → 客户端失联，买入窗口内即时软重连后重试读资金（一次）...")
+            try:
+                if self.guard.soft_reconnect_now():
+                    balance = self.trader.get_balance()
+            except Exception as e:
+                logger.error(f"  → 软重连异常: {e}")
+        if not balance and not self.trader.is_connected:
+            logger.warning("  → 桌面不可用，等待恢复后继续买入...")
+            if not self.trader.wait_for_desktop(timeout_seconds=300):
+                logger.error("  → 桌面恢复超时，取消本次买入。")
                 return
+            logger.info("  → 桌面已恢复，重新获取资金...")
+            balance = self.trader.get_balance()
+        if not balance:
+            logger.warning("  → 资金数据获取失败（GUI 异常或验证码），取消买入。")
+            return
         logger.info("  → 资金获取成功")
 
         available_cash = float(balance.get('可用', balance.get('可用余额', balance.get('可用金额', 0))))

@@ -20,6 +20,7 @@ def load_execution():
     """加载 execution_controller，mock 掉 trader 依赖（沿用持久化测试的口径）。"""
     trader_module = types.ModuleType('core.automation.trader_interface')
     trader_module.AutoTrader = Mock
+    trader_module.is_disconnect_error = Mock(return_value=False)
     with patch.dict(sys.modules, {trader_module.__name__: trader_module}), \
             patch('logging.FileHandler', return_value=__import__('logging').NullHandler()), \
             patch('logging.basicConfig'):

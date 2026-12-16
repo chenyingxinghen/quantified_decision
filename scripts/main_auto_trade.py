@@ -35,6 +35,7 @@ from config.automation_config import (
     AUTO_MIN_CONFIDENCE, AUTO_TOP_N, MAX_POSITIONS_AUTO,
     BUY_WINDOW_START, BUY_WINDOW_END, SELL_WINDOW_START, SELL_WINDOW_END,
     SIGNAL_PRIMARY_TIME, SIGNAL_FALLBACK_TIME,
+    CONNECTION_HEALTH_LEAD_MINUTES, CONNECTION_HEALTH_TAIL_MINUTES,
     DRY_RUN
 )
 from config.baostock_config import SYSTEM_DATA_DIR, DATABASE_PATH
@@ -288,6 +289,30 @@ def recover_signals_on_startup(controller) -> List[Dict]:
     return get_latest_signals()
 
 
+def health_window_crons(lead_minutes: int, tail_minutes: int,
+                        windows=((BUY_WINDOW_START, BUY_WINDOW_END),
+                                 (SELL_WINDOW_START, SELL_WINDOW_END))):
+    """生成连接健康检查的 cron 注册参数 [(hour, minute_expr), ...]。
+
+    只围绕每个交易窗口（含前置 lead / 后置 tail 缓冲）逐分钟检查，
+    跨小时自动切片。抽出为纯函数便于单测。
+    """
+    result = []
+    for window_start, window_end in windows:
+        sh, sm, _ = map(int, window_start.split(':'))
+        eh, em, _ = map(int, window_end.split(':'))
+        start_total = sh * 60 + sm - lead_minutes
+        end_total = eh * 60 + em + tail_minutes
+        cur = start_total
+        while cur <= end_total:
+            hour, minute = divmod(cur, 60)
+            hour_end = min((hour + 1) * 60 - 1, end_total)
+            minute_expr = ','.join(str(m) for m in range(minute, hour_end - hour * 60 + 1,4))
+            result.append((hour, minute_expr))
+            cur = hour_end + 1
+    return result
+
+
 def keep_display_awake():
     """
     防止系统锁屏/息屏 + 保持 SendInput 前台权限的后台线程。
@@ -384,8 +409,9 @@ def main_loop():
         awake_thread.start()
 
     trader = AutoTrader()
-    controller = ExecutionController(trader)
     guard = ConnectionGuard(trader)
+    # 注入守护器：买入读资金失败时可在锁内即时软重连重试一次。
+    controller = ExecutionController(trader, guard=guard)
 
     # 初始化：交给连接守护器。启动失败不再直接退出进程，而是由守护器做
     # 有界重试 + （窗口外）重启下单程序；最终失败也保留调度器，让心跳
@@ -503,12 +529,12 @@ def main_loop():
     # 4. 盘中心跳日志 (每半小时一次)
     scheduler.add_job(job_heartbeat, CronTrigger(day_of_week='mon-fri', hour="9-15", minute="0,30"))
 
-    # 4b. 连接健康检查（每 5 分钟一次，盘中 8:30-15:00）。
-    #     下单动作持锁期间守护器会跳过探测/重启，不与在途委托冲突。
-    scheduler.add_job(job_connection_health, CronTrigger(
-        day_of_week='mon-fri', hour="8-14", minute="0,5,10,15,20,25,30,35,40,45,50,55"))
-    scheduler.add_job(job_connection_health, CronTrigger(
-        day_of_week='mon-fri', hour="15", minute="0"))
+    # 4b. 连接健康检查：只围绕两个交易窗口运行（含前置/后置缓冲）。
+    #     非交易时段不需要维持下单程序会话；窗口内守护器即时软重连。
+    for hour, minute_expr in health_window_crons(
+            CONNECTION_HEALTH_LEAD_MINUTES, CONNECTION_HEALTH_TAIL_MINUTES):
+        scheduler.add_job(job_connection_health, CronTrigger(
+            day_of_week='mon-fri', hour=hour, minute=minute_expr))
 
     # 5. 启动时检查：如果当前就在交易窗口内，则立即触发一次买入/卖出检查
     now_str = datetime.now().strftime("%H:%M:%S")

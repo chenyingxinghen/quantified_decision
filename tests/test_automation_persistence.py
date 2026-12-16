@@ -32,6 +32,7 @@ class AutomationPersistenceTests(unittest.TestCase):
     def setUpClass(cls):
         trader_module = types.ModuleType('core.automation.trader_interface')
         trader_module.AutoTrader = Mock
+        trader_module.is_disconnect_error = Mock(return_value=False)
         with patch.dict(sys.modules, {trader_module.__name__: trader_module}), \
                 patch('logging.FileHandler', return_value=logging.NullHandler()), \
                 patch('logging.basicConfig'), \
@@ -395,6 +396,36 @@ class AutomationPersistenceTests(unittest.TestCase):
         self.controller.sync_positions.assert_not_called()
         self.assertEqual(self.controller.tracking_data['processed_today'], {})
 
+    def test_disconnected_balance_reconnects_once_then_retries(self):
+        """买入读资金遇断连：软重连一次后重试成功→继续买入（不重复重连）。"""
+        self._prime_buy()
+        guard = Mock()
+        guard.soft_reconnect_now.return_value = True
+        self.controller.guard = guard
+        self.trader.is_connected = False
+        self.trader.get_balance.side_effect = [
+            None, {'可用': 10000.0, '总资产': 10000.0},  # 首次失败，重连后成功
+            {'可用': 10000.0, '总资产': 10000.0},        # 买入循环内再读资金
+        ]
+        self.controller.execute_buys()
+        guard.soft_reconnect_now.assert_called_once()
+        # 首次失败 + 重连后重试 + 买入循环内再读 = 3 次
+        self.assertEqual(self.trader.get_balance.call_count, 3)
+        self.trader.buy.assert_called_once_with('000001', amount=100, price=10.0)
+
+    def test_disconnected_balance_reconnect_failure_cancels_buy(self):
+        """软重连仍失败且不重连：取消买入，不调用 wait_for_desktop 空等。"""
+        self._prime_buy()
+        guard = Mock()
+        guard.soft_reconnect_now.return_value = False
+        self.controller.guard = guard
+        self.trader.is_connected = False
+        self.trader.get_balance.return_value = None
+        self.trader.wait_for_desktop = Mock(return_value=False)
+        self.controller.execute_buys()
+        guard.soft_reconnect_now.assert_called_once()
+        self.trader.buy.assert_not_called()
+
     def test_fresh_data_executes_once_and_then_is_idempotent(self):
         self._prime_buy()
         self.controller.execute_buys()
@@ -713,6 +744,22 @@ class AutomationPersistenceTests(unittest.TestCase):
         self.assertIn({'day_of_week': 'mon-fri', 'hour': 8, 'minute': 45}, triggers)
         self.assertIn({'day_of_week': 'mon-fri', 'hour': 9, 'minute': 32}, triggers)
         self.assertIn({'day_of_week': 'mon-fri', 'hour': 14, 'minute': 59}, triggers)
+
+    def test_health_check_jobs_only_around_trade_windows(self):
+        """连接健康检查只生成买卖窗口附近的 cron（含缓冲），非窗口时段不生成。"""
+        crons = self.app.health_window_crons(15, 5)
+        hours = {h for h, _ in crons}
+        # 买入 09:15-09:30 → 09:00-09:35（hour=9）
+        # 卖出 14:50-14:57 → 14:35-15:02（hour=14,15）
+        self.assertLessEqual(hours, {9, 14, 15})
+        self.assertEqual(hours, {9, 14, 15})
+        # 买入窗 minute 含 0（前置缓冲）与 35（后置缓冲）
+        buy_minutes = set(m for h, expr in crons if h == 9 for m in expr.split(','))
+        self.assertIn('0', buy_minutes)
+        self.assertIn('35', buy_minutes)
+        # 卖出窗跨到 15 点 0-2 分
+        tail = [expr for h, expr in crons if h == 15]
+        self.assertEqual(tail, ['0,1,2'])
 
     def test_tracking_serialization_failure_does_not_truncate_existing_file(self):
         self.controller._save_tracking()

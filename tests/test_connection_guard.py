@@ -5,7 +5,7 @@ import types
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, PropertyMock, patch
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -127,16 +127,18 @@ class ConnectionGuardTests(unittest.TestCase):
         market_app.kill.assert_not_called()
 
     # ── 阈值 / 冷却 ──────────────────────────────────────────
-    def test_consecutive_failures_threshold_defers_recovery(self):
+    def test_consecutive_failures_threshold_defers_recovery_outside_window(self):
+        """窗口外、进程存活但 GUI 不可读：需达阈值才硬重启；窗口内则立即重连。"""
         trader = make_trader(balance=None)
         guard = cg.ConnectionGuard(trader, fail_threshold=3)
-        ps = make_psutil([])
-        with patch.dict(sys.modules, {'psutil': ps}), \
-                patch.object(cg.time, 'time', return_value=1000.0):
-            self.assertFalse(guard.ensure_connected(now=datetime(2026, 12, 15, 9, 20)))
-            self.assertFalse(guard.ensure_connected(now=datetime(2026, 12, 15, 9, 20)))
+        proc = make_proc(123, guard.exe_path)  # 进程存活 → 非 hard_lost
+        with patch.dict(sys.modules, {'psutil': make_psutil([proc])}), \
+                patch.object(cg.time, 'time', return_value=1000.0), \
+                patch.object(cg.os, 'startfile', create=True):
+            self.assertFalse(guard.ensure_connected(now=datetime(2026, 12, 15, 10, 0)))
+            self.assertFalse(guard.ensure_connected(now=datetime(2026, 12, 15, 10, 0)))
             trader.connect.assert_not_called()
-            self.assertTrue(guard.ensure_connected(now=datetime(2026, 12, 15, 9, 20)))
+            self.assertTrue(guard.ensure_connected(now=datetime(2026, 12, 15, 10, 0)))
         trader.connect.assert_called_once()
 
     def test_restart_cooldown_prevents_second_restart(self):
@@ -225,6 +227,80 @@ class ConnectionGuardTests(unittest.TestCase):
             ok = guard.startup_connect(now=datetime(2026, 12, 15, 9, 20))
         self.assertFalse(ok)
         startfile.assert_not_called()
+
+
+class LivelockFixTests(unittest.TestCase):
+    """2026-12-16 事故修复：句柄失效识别 + 软重连不受锁阻塞 + 窗口内即时重连。"""
+
+    def test_disconnect_error_tokens_include_invalid_handle(self):
+        from core.automation.trader_interface import is_disconnect_error
+        for msg in ('Handle 10813514 is not a vaild window handle',
+                    'not a valid window handle', 'no active desktop'):
+            with self.subTest(msg=msg):
+                self.assertTrue(is_disconnect_error(msg))
+        self.assertFalse(is_disconnect_error('资金不足'))
+
+    def test_get_balance_marks_disconnected_on_invalid_handle(self):
+        """get_balance 遇句柄失效须置 is_connected=False（旧判据漏掉→买入不重连）。"""
+        from core.automation.trader_interface import AutoTrader
+        trader = AutoTrader.__new__(AutoTrader)  # 跳过 __init__ 的目录创建
+        trader.dry_run = False
+        trader.is_connected = True
+        # easytrader 的 balance 是 property：用一个读取即抛异常的替身对象
+        class BrokenUser:
+            @property
+            def balance(self):
+                raise RuntimeError('Handle 10813514 is not a vaild window handle')
+
+        trader.user = BrokenUser()
+        with patch('core.automation.trader_interface.logger'):
+            self.assertIsNone(trader.get_balance())
+        self.assertFalse(trader.is_connected)
+
+    def test_soft_reconnect_not_blocked_by_trade_lock(self):
+        """软重连不需要 trade_action 锁：持锁期间仍能重连（旧实现被饿死）。"""
+        trader = make_trader(balance=None)
+        guard = cg.ConnectionGuard(trader, fail_threshold=2)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold():
+            with guard.trade_action():
+                entered.set()
+                release.wait(5)
+
+        thread = threading.Thread(target=hold, daemon=True)
+        thread.start()
+        self.assertTrue(entered.wait(3))
+        try:
+            # 买入持锁期间，主动软重连（买入 job 场景）仍可执行
+            self.assertTrue(guard.soft_reconnect_now())
+            trader.connect.assert_called_once()
+        finally:
+            release.set()
+            thread.join(timeout=3)
+
+    def test_window_hard_loss_reconnects_immediately_before_threshold(self):
+        """窗口内进程已不在（硬失联）：第 1 次探测就重连，不等 2 次阈值。"""
+        trader = make_trader(balance={'可用': 1.0})
+        guard = cg.ConnectionGuard(trader, fail_threshold=2)
+        with patch.dict(sys.modules, {'psutil': make_psutil([])}), \
+                patch.object(cg.time, 'time', return_value=1000.0):
+            ok = guard.ensure_connected(now=datetime(2026, 12, 15, 9, 20))
+        self.assertTrue(ok)
+        trader.connect.assert_called_once()
+
+    def test_soft_reconnect_throttled_within_interval(self):
+        """窗口内多次探测，60s 内只重连一次，避免抖动。"""
+        trader = make_trader(balance={'可用': 1.0})
+        guard = cg.ConnectionGuard(trader, fail_threshold=2)
+        with patch.dict(sys.modules, {'psutil': make_psutil([])}), \
+                patch.object(cg.time, 'time', return_value=1000.0):
+            self.assertTrue(guard.ensure_connected(now=datetime(2026, 12, 15, 9, 20)))
+            # 第二次探测：节流挡住，返回 False，但不再调 connect
+            guard._consecutive_failures = 1
+            self.assertFalse(guard.ensure_connected(now=datetime(2026, 12, 15, 9, 21)))
+        trader.connect.assert_called_once()
 
 
 if __name__ == '__main__':

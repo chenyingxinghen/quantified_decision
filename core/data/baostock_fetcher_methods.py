@@ -4,12 +4,44 @@ import threading
 import time
 import os
 import sqlite3
+import threading
 from datetime import datetime
 from typing import Optional, List, Any
 from config import MARKET_PREFIXES, ADJUST_FLAG, REQUEST_INTERVAL, API_DAILY_QUOTA
 
 class QuotaExceededError(Exception):
     pass
+
+
+# 网络超时后强制重登的退避与上限（2026-12-28 黑名单事故后加）。
+# Baostock 对同一账号/IP 只允许 1 个会话，超时后每次重试都 force login
+# 会在服务端拉黑（当日行业快照 3 期 × 3 尝试 × 3 重试 = 27 次重登失败）。
+_RELOGIN_BACKOFF_BASE = 2.0
+_RELOGIN_BACKOFF_MAX = 30.0
+_MAX_FORCED_RELOGINS = 2
+_BLACKLIST_COOLDOWN = 300.0
+
+_blacklist_lock = threading.Lock()
+_blacklist_until = 0.0
+
+
+def _mark_server_blacklist():
+    """标记服务端拉黑，进程内冷却期内不再发起登录/查询。"""
+    global _blacklist_until
+    with _blacklist_lock:
+        _blacklist_until = time.monotonic() + _BLACKLIST_COOLDOWN
+
+
+def _blacklist_blocked() -> bool:
+    with _blacklist_lock:
+        return time.monotonic() < _blacklist_until
+
+
+def _sleep_backoff(step: int) -> float:
+    """指数退避（含上限），返回等待秒数。"""
+    delay = min(_RELOGIN_BACKOFF_BASE * (2 ** step), _RELOGIN_BACKOFF_MAX)
+    time.sleep(delay)
+    return delay
 
 def _register_api_call(n: int = 1, gate: bool = True):
     """
@@ -113,46 +145,71 @@ def _bs_query(method_name: str, **kwargs) -> Any:
     last_error = ""
     method = getattr(bs, method_name)
 
+    if _blacklist_blocked():
+        print(f"✗ {method_name} 跳过: Baostock 服务端黑名单冷却中")
+        return None
+
     # 每个逻辑请求在正式发起前登记一次配额：原子地检查上限并计数，超限即抛异常拦截。
     # 放在重试循环之外 => 每个逻辑请求只计一次（含其内部重试），杜绝原先每次重试重复计数的问题。
     _register_api_call(1, gate=True)
 
+    relogins = 0
+
+    def _force_relogin(reason: str) -> bool:
+        """带指数退避和次数上限的强制重登，避免超时风暴触发服务端黑名单。"""
+        nonlocal relogins
+        if _blacklist_blocked():
+            return False
+        if relogins >= _MAX_FORCED_RELOGINS:
+            print(f"  ⚠ {method_name} 强制重登已达上限 {_MAX_FORCED_RELOGINS} ({reason})，停止重试。")
+            return False
+        relogins += 1
+        delay = _sleep_backoff(relogins - 1)
+        print(f"  [PID {os.getpid()}] 退避 {delay:.0f}s 后强制重登 "
+              f"({reason}, {relogins}/{_MAX_FORCED_RELOGINS})...")
+        if _blacklist_blocked():
+            return False
+        from .baostock_fetcher import BaostockFetcher
+        try:
+            return BaostockFetcher._bs_login(force=True)
+        except Exception as e:
+            print(f"  ⚠ 强制重登异常: {e}")
+            return False
+
     for attempt in range(max_retries):
+        if _blacklist_blocked():
+            print(f"✗ {method_name} 中止: Baostock 服务端黑名单冷却中")
+            return None
         try:
             if REQUEST_INTERVAL > 0:
                 time.sleep(REQUEST_INTERVAL)
 
             rs = method(**kwargs)
-            
+
             if rs is None:
                 continue
 
             if rs.error_code != '0':
                 last_error = rs.error_msg
-                
+
                 if "用户未登录" in last_error or "you don't login" in last_error.lower():
-                    # 核心修复：如果发现未登录，尝试重新登录并重试
-                    from .baostock_fetcher import BaostockFetcher
-                    print(f"  [PID {os.getpid()}] ⚠ 检测到会话失效，正在重新登录...")
-                    if BaostockFetcher._bs_login(force=True):
-                        continue # 重新循环，执行 method(**kwargs)
-                
+                    # 会话失效：退避后强制重登，成功才继续下一次查询
+                    if _force_relogin("会话失效"):
+                        continue
+                    return None
+
                 if "接收数据异常" in last_error or "网络接收错误" in last_error or "10001001" in last_error:
                     print(f"  ⚠ {method_name} 第 {attempt+1} 次失败: {last_error}，正在重试...")
-                    try:
-                        from .baostock_fetcher import BaostockFetcher
-                        BaostockFetcher._bs_login(force=True)
-                    except Exception:
-                        pass
-                    time.sleep(2 ** attempt)
+                    if not _force_relogin("网络接收失败"):
+                        return None
                     continue
                 else:
                     print(f"✗ {method_name} 失败: {last_error}")
                     return None
-            
+
             # 预抓取所有数据
             return CachedResultSet(rs)
-                
+
         except QuotaExceededError:
             raise
         except Exception as e:
@@ -161,16 +218,12 @@ def _bs_query(method_name: str, **kwargs) -> Any:
             # WinError 10057 / 10054 等 socket 断连错误，需要重新登录后再重试
             socket_errors = ("10057", "10054", "10053", "套接字", "socket", "WinError")
             if any(kw in last_error for kw in socket_errors):
-                try:
-                    from .baostock_fetcher import BaostockFetcher
-                    print(f"  [PID {os.getpid()}] ⚠ 检测到 socket 断连，正在重新登录...")
-                    BaostockFetcher._bs_login(force=True)
-                except Exception as login_err:
-                    print(f"  ⚠ 重新登录失败: {login_err}")
-            if attempt < max_retries - 1:
-                time.sleep(2 ** attempt)
+                if not _force_relogin("socket 断连"):
+                    return None
+            elif attempt < max_retries - 1:
+                _sleep_backoff(attempt)
             continue
-            
+
     print(f"✗ {method_name} 最终失败: {last_error}")
     return None
 

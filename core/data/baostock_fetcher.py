@@ -218,6 +218,12 @@ class BaostockFetcher:
                         pass
                 else:
                     print(f"Baostock 登录失败 (PID: {os.getpid()}): {lg.error_msg}")
+                    if "黑名单" in str(lg.error_msg):
+                        try:
+                            from .baostock_fetcher_methods import _mark_server_blacklist
+                            _mark_server_blacklist()
+                        except Exception:
+                            pass
                     _close_bs_socket()
                     _release_bs_session_lock()  # 登录失败同样要释放锁
                     return False

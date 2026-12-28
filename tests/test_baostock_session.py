@@ -261,10 +261,12 @@ class BaostockReconnectTests(unittest.TestCase):
         from core.data import baostock_fetcher, baostock_fetcher_methods
 
         self.methods = baostock_fetcher_methods
+        self.methods._blacklist_until = 0.0
+        self.addCleanup(setattr, self.methods, '_blacklist_until', 0.0)
         self.login = patch.object(baostock_fetcher.BaostockFetcher, '_bs_login',
                                   return_value=True).start()
         patch.object(self.methods, '_register_api_call').start()
-        patch.object(self.methods.time, 'sleep').start()
+        self.sleep = patch.object(self.methods.time, 'sleep').start()
         self.addCleanup(patch.stopall)
 
     def test_network_error_and_expired_session_force_real_reconnect(self):
@@ -291,6 +293,41 @@ class BaostockReconnectTests(unittest.TestCase):
             result = self.methods._bs_query('query_history_k_data_plus')
         self.assertEqual(result.error_code, '0')
         self.login.assert_called_once_with(force=True)
+
+    def test_relogin_is_capped_and_backs_off_on_persistent_network_error(self):
+        failed = types.SimpleNamespace(error_code='1', error_msg='网络接收错误。')
+        with patch.object(self.methods.bs, 'query_history_k_data_plus',
+                          return_value=failed) as query:
+            self.assertIsNone(self.methods._bs_query('query_history_k_data_plus', code='sh.600000'))
+        self.assertEqual(query.call_count, 3)
+        self.assertEqual(self.login.call_count, self.methods._MAX_FORCED_RELOGINS)
+        sleeps = [call.args[0] for call in self.sleep.call_args_list]
+        self.assertIn(self.methods._RELOGIN_BACKOFF_BASE, sleeps)
+        self.assertIn(self.methods._RELOGIN_BACKOFF_BASE * 2, sleeps)
+
+
+class BaostockBlacklistTests(unittest.TestCase):
+    def setUp(self):
+        from core.data import baostock_fetcher, baostock_fetcher_methods
+        self.fetcher = baostock_fetcher
+        self.methods = baostock_fetcher_methods
+        self.methods._blacklist_until = 0.0
+        self.addCleanup(setattr, self.methods, '_blacklist_until', 0.0)
+        patch.object(self.methods, '_register_api_call').start()
+        patch.object(self.methods.time, 'sleep').start()
+        patch.object(self.fetcher, '_acquire_bs_session_lock').start()
+        patch.object(self.fetcher, '_release_bs_session_lock').start()
+        patch.object(self.fetcher, '_close_bs_socket').start()
+        self.addCleanup(patch.stopall)
+
+    def test_blacklist_login_enters_cooldown_and_short_circuits_queries(self):
+        with patch('baostock.login', return_value=types.SimpleNamespace(
+                error_code='1', error_msg='黑名单用户，请与管理员联系')):
+            self.assertFalse(self.fetcher.BaostockFetcher._bs_login(force=True))
+        self.assertTrue(self.methods._blacklist_blocked())
+        with patch.object(self.methods.bs, 'query_history_k_data_plus') as query:
+            self.assertIsNone(self.methods._bs_query('query_history_k_data_plus', code='sh.600000'))
+        query.assert_not_called()
 
 
 if __name__ == '__main__':

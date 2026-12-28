@@ -45,7 +45,7 @@ from core.automation.trader_interface import AutoTrader
 from config.automation_config import (
     SINGLE_BUY_RATIO, CASH_BUFFER, MAX_POSITIONS_AUTO,
     BUY_WINDOW_START, BUY_WINDOW_END, SELL_WINDOW_START, SELL_WINDOW_END,
-    AUTO_MIN_DATA_COVERAGE,
+    AUTO_MIN_DATA_COVERAGE, SELL_RETRY_MAX_ATTEMPTS,
 )
 from config.strategy_config import TIME_STOP_DAYS, TIME_STOP_MIN_LOSS_PCT
 from core.exit_rules import evaluate_exit
@@ -229,6 +229,18 @@ class OperationStatus(Enum):
     RETRY = "RETRY"              # 可重试的失败（如OCR错误、超时）
     SKIPPED = "SKIPPED"          # 无需执行（如已持仓、资金不足）
     UNKNOWN = "UNKNOWN"          # 状态不明（如连接成功但未见明确回执）
+
+
+# 仅「委托确定未发出」的状态允许在尾盘窗口内重试。
+# SUCCESS=已成交/已报，UNKNOWN=结果未确认，两者一律阻断重发。
+_SELL_RETRYABLE_STATUSES = frozenset({
+    OperationStatus.FAILED.value,
+    OperationStatus.SKIPPED.value,
+})
+
+
+def _sell_retryable(status) -> bool:
+    return status in _SELL_RETRYABLE_STATUSES
 
 
 import re as _re
@@ -436,15 +448,24 @@ class ExecutionController:
                 signals = []
         self.signals_cache = signals
 
-        # 如果是新的一天，重置 processed_today
+        # 如果是新的一天，重置 processed_today 与卖出重试计数
         if self.tracking_data.get("current_day") != today:
             logger.info(f"新交易日检测: {today}，重置处理记录。")
             self.tracking_data["current_day"] = today
             self.tracking_data["processed_today"] = {}
+            self.tracking_data["sell_retry_counts"] = {}
 
         self.tracking_data["pending_buys"] = [s['stock_code'] for s in signals]
         self._save_tracking()
         logger.info(f"已加载今日买入信号: {self.tracking_data['pending_buys']}")
+
+    def _sell_retry_counts(self) -> Dict[str, int]:
+        """读取/初始化当日卖出明确失败的重试计数（随 tracking 持久化）。"""
+        counts = self.tracking_data.get('sell_retry_counts')
+        if not isinstance(counts, dict):
+            counts = {}
+            self.tracking_data['sell_retry_counts'] = counts
+        return counts
 
     def restore_signals_from_tracking(self, full_signals: List[Dict]) -> List[Dict]:
         """
@@ -605,6 +626,8 @@ class ExecutionController:
         允许重试的只有两类**明确发生在提交之前**的拒绝/故障：
           1. 涨跌停价格越界（券商明确拒绝，回执里带允许价格区间）；
           2. 验证码识别失败（连数据都没读到，委托不可能发出）。
+        桌面不可交互（no active desktop / moving mouse cursor）只来自 pywinauto
+        的 click_input，发生在提交点击之前，返回 FAILED（可由尾盘 job 有限次重试）；
         其余一律返回 UNKNOWN，由调用方写 tracking 并交人工核对今日委托。
 
         price_adjust_callback: (min_price, max_price) -> bool，遇到涨跌限制时调用。
@@ -952,13 +975,30 @@ class ExecutionController:
                 logger.info(f"  {code} 今日买入 (T+1 保护)，跳过。")
                 continue
             
-            # 幂等：**任何**终态都阻断本日再次卖出。
-            # 旧实现只跳过 SUCCESS/SKIPPED，FAILED 会在每分钟一次的尾盘 job 里
-            # 被重新执行（2026-11-12 688557 就是这样被提交了 6 次）；UNKNOWN 更不能重发。
+            # 幂等分层：
+            #   SUCCESS / UNKNOWN —— 委托已发出或结果未确认，本日绝不重发
+            #     （2026-11-12 688557 因 UNKNOWN 被重发 6 次）。
+            #   FAILED / SKIPPED —— 明确发生在提交前的拒绝或桌面断连，委托未发出；
+            #     允许在尾盘窗口内有限次重试，避免一次瞬时 GUI 抖动整日错过卖出。
+            #     每轮都重新 sync_positions，若先前委托其实已冻结股份，可用余额为 0，
+            #     attempt_sell 会直接跳过，不会产生第二笔委托。
             sell_status = self.tracking_data["processed_today"].get(f"sell_{base_code}")
-            if sell_status is not None:
+            if sell_status is not None and not _sell_retryable(sell_status):
                 logger.info(f"  {code} 今日已有卖出终态记录 (状态: {sell_status})，跳过防止重复下单。")
                 continue
+            retry_counts = self._sell_retry_counts()
+            if sell_status is not None:
+                attempts = retry_counts.get(base_code, 0)
+                if attempts >= SELL_RETRY_MAX_ATTEMPTS:
+                    logger.warning(
+                        f"  {code} 今日卖出明确失败 ({sell_status})，"
+                        f"已达 {SELL_RETRY_MAX_ATTEMPTS} 次重试上限，停止尝试。"
+                    )
+                    continue
+                logger.warning(
+                    f"  {code} 上次卖出明确失败 ({sell_status})，"
+                    f"尾盘窗口内第 {attempts + 1}/{SELL_RETRY_MAX_ATTEMPTS} 次尝试..."
+                )
 
             # 获取元数据
             meta = self.tracking_data["positions"].get(base_code, {})
@@ -1014,16 +1054,26 @@ class ExecutionController:
                 logger.info(f"  {code} 触发卖出: {reason} | 持有 {holding_days}D | 浮盈 {unrealized_pnl_pct*100:.2f}%")
                 success, op_status = self._do_sell_robust(code, ref_price=current_price, is_st=is_st, avail_amount=avail_amount)
 
-                # 无论成功/跳过/失败/未确认，都写终态并立即落盘，
-                # 杜绝跨调度周期重复提交（旧实现漏写了 UNKNOWN，且注释与跳过名单矛盾）。
+                # 任何结果都立即落盘：SUCCESS / UNKNOWN 成不可逆终态，
+                # 仅明确提交前失败（FAILED / SKIPPED）计入有限次重试。
                 self.tracking_data["processed_today"][f"sell_{base_code}"] = op_status.value
+                retry_counts = self._sell_retry_counts()
                 if op_status == OperationStatus.SUCCESS:
+                    retry_counts.pop(base_code, None)
                     if success and base_code in self.tracking_data["positions"]:
                         del self.tracking_data["positions"][base_code]
                 elif op_status == OperationStatus.UNKNOWN:
+                    retry_counts.pop(base_code, None)
                     logger.error(
                         f"  [待人工核对] {code} 卖出委托结果未确认，本日**不再自动重发**；"
                         f"请查询券商今日委托/成交后再决定撤单或补卖，本地持仓元数据保留。"
+                    )
+                else:
+                    retry_counts[base_code] = retry_counts.get(base_code, 0) + 1
+                    logger.warning(
+                        f"  [可重试] {code} 卖出明确失败 ({op_status.value})，"
+                        f"已用 {retry_counts[base_code]}/{SELL_RETRY_MAX_ATTEMPTS} 次，"
+                        f"尾盘窗口内后续周期将重新尝试。"
                     )
                 self._save_tracking()
             else:

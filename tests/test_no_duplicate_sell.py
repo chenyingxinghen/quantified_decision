@@ -7,7 +7,8 @@
 
 本测试锁定以下不变量：
   1. 异常、伪 success、超时、未知回执绝不触发第二次下单；
-  2. 任何终态（含 FAILED / UNKNOWN）都阻断跨调度周期重卖；
+  2. SUCCESS / UNKNOWN 永久阻断跨调度周期重卖；明确提交前失败
+     （FAILED / SKIPPED）只在尾盘窗口内有限次重试；
   3. 拒绝类弹窗必须关闭并回传原文；
   4. 弹窗循环结束不得无条件返回 success；
   5. 提交只允许点一次，绝不补发 {ENTER}。
@@ -221,16 +222,86 @@ class NoDuplicateSellTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def test_execute_sells_skips_every_terminal_state(self):
-        """FAILED / UNKNOWN 也必须像 SUCCESS 一样阻断下一分钟的尾盘 job。"""
+    def test_execute_sells_skips_success_and_unknown(self):
+        """SUCCESS / UNKNOWN 阻断下一分钟尾盘 job，绝不能重发。"""
         self._prime_sell_controller()
-        statuses = [s.value for s in self.ec.OperationStatus]
-        for status in statuses:
-            with self.subTest(status=status):
-                self.controller.tracking_data["processed_today"] = {"sell_688557": status}
+        for status in (self.ec.OperationStatus.SUCCESS, self.ec.OperationStatus.UNKNOWN):
+            with self.subTest(status=status.value):
+                self.controller.tracking_data["processed_today"] = {"sell_688557": status.value}
+                self.controller.tracking_data["sell_retry_counts"] = {}
                 self.controller._do_sell_robust.reset_mock()
                 self.controller.execute_sells()
                 self.controller._do_sell_robust.assert_not_called()
+
+    def test_failed_sell_retries_within_sell_window_then_succeeds(self):
+        """12-28 300800 场景：桌面瞬时不可交互失败后，后续周期应重试并成功。"""
+        self._prime_sell_controller()
+        self.controller._do_sell_robust = Mock(side_effect=[
+            (False, self.ec.OperationStatus.FAILED),
+            (True, self.ec.OperationStatus.SUCCESS),
+        ])
+        self.controller.execute_sells()
+        self.assertEqual(self.controller._do_sell_robust.call_count, 1)
+        self.assertEqual(
+            self.controller.tracking_data["processed_today"]["sell_688557"],
+            self.ec.OperationStatus.FAILED.value,
+        )
+        self.assertEqual(self.controller.tracking_data["sell_retry_counts"]["688557"], 1)
+
+        self.controller.execute_sells()
+        self.assertEqual(self.controller._do_sell_robust.call_count, 2)
+        self.assertEqual(
+            self.controller.tracking_data["processed_today"]["sell_688557"],
+            self.ec.OperationStatus.SUCCESS.value,
+        )
+        self.assertIsNone(self.controller.tracking_data["sell_retry_counts"].get("688557"))
+        self.assertNotIn('688557', self.controller.tracking_data["positions"])
+
+        # 成功后第三轮不得再发单
+        self.controller.execute_sells()
+        self.assertEqual(self.controller._do_sell_robust.call_count, 2)
+
+    def test_failed_sell_retry_is_bounded(self):
+        """连续明确失败时最多尝试 SELL_RETRY_MAX_ATTEMPTS 次，避免窗口内空转。"""
+        self._prime_sell_controller()
+        self.controller._do_sell_robust = Mock(
+            return_value=(False, self.ec.OperationStatus.FAILED)
+        )
+        limit = self.ec.SELL_RETRY_MAX_ATTEMPTS
+        for _ in range(limit + 2):
+            self.controller.execute_sells()
+        self.assertEqual(self.controller._do_sell_robust.call_count, limit)
+        self.assertEqual(
+            self.controller.tracking_data["sell_retry_counts"]["688557"], limit
+        )
+
+    def test_skipped_sell_can_retry(self):
+        """SKIPPED（明确拒绝/可卖数量为 0）同样允许后续周期重试。"""
+        self._prime_sell_controller()
+        self.controller._do_sell_robust = Mock(side_effect=[
+            (False, self.ec.OperationStatus.SKIPPED),
+            (True, self.ec.OperationStatus.SUCCESS),
+        ])
+        self.controller.execute_sells()
+        self.controller.execute_sells()
+        self.assertEqual(self.controller._do_sell_robust.call_count, 2)
+
+    def test_unknown_after_failed_retry_permanently_blocks(self):
+        """重试一旦落入 UNKNOWN（结果未确认），立即转为不可逆终态，禁止再发。"""
+        self._prime_sell_controller()
+        self.controller._do_sell_robust = Mock(side_effect=[
+            (False, self.ec.OperationStatus.FAILED),
+            (False, self.ec.OperationStatus.UNKNOWN),
+        ])
+        self.controller.execute_sells()
+        self.controller.execute_sells()
+        self.controller.execute_sells()
+        self.assertEqual(self.controller._do_sell_robust.call_count, 2)
+        self.assertEqual(
+            self.controller.tracking_data["processed_today"]["sell_688557"],
+            self.ec.OperationStatus.UNKNOWN.value,
+        )
+        self.assertIn('688557', self.controller.tracking_data["positions"])
 
     def test_execute_sells_persists_unknown_and_keeps_position(self):
         """结果未确认也要落盘，且不能删本地持仓元数据。"""
